@@ -477,11 +477,16 @@ export function validateLkmResult(result: JsonObject): ValidationResult {
   const merchant = getMerchantData(result)
   const keteranganKunjungan = getKeteranganKunjungan(result)
   const tableKeterangan = getTableKeterangan(result)
-  const hasKeyword = hasVisitKeyword(keteranganKunjungan)
-  const hasAllVisitKeyword = hasAllVisitKeywords(keteranganKunjungan)
+  const keywordSourceText = [keteranganKunjungan, tableKeterangan]
+    .filter((entry) => entry.trim().length > 0)
+    .join(' ')
+    .trim()
+  const hasKeyword = hasVisitKeyword(keywordSourceText)
+  const hasAllVisitKeyword = hasAllVisitKeywords(keywordSourceText)
   const hasKeywordInKeteranganKunjungan = hasVisitKeyword(keteranganKunjungan)
   const hasKeywordInTableKeterangan = hasVisitKeyword(tableKeterangan)
-  const hasKeywordForBrizziOnly = hasKeywordInKeteranganKunjungan || hasKeywordInTableKeterangan
+  const hasKeywordForBrizziOnly =
+    hasKeywordInKeteranganKunjungan || hasKeywordInTableKeterangan
 
   const cardSales = collectCardSales(result)
   const qrisReceipts = collectQrisReceipts(result)
@@ -543,6 +548,8 @@ export function validateLkmResult(result: JsonObject): ValidationResult {
       allowedByBrizziOnly,
       hasKeyword,
       keteranganKunjungan,
+      tableKeterangan,
+      keywordSourceText,
     },
   }
 
@@ -599,6 +606,8 @@ export function validateLkmResult(result: JsonObject): ValidationResult {
       hasQrisTransactions,
       hasAllVisitKeyword,
       keteranganKunjungan,
+      tableKeterangan,
+      keywordSourceText,
       requiredKeywords: VISIT_KEYWORDS,
     },
   }
@@ -615,14 +624,15 @@ export function validateLkmResult(result: JsonObject): ValidationResult {
       : 'Brizzi-only tanpa keyword (jarak jauh/remote/online) pada tabel keterangan maupun keterangan kunjungan.',
     evidence: {
       isBrizziOnly,
-      hasKeywordInKeteranganKunjungan,
-      hasKeywordInTableKeterangan,
-      hasKeywordForBrizziOnly,
       hasCardTransactions,
       hasQrisTransactions,
       hasBrizziTransactions,
+      hasKeywordInKeteranganKunjungan,
+      hasKeywordInTableKeterangan,
+      hasKeywordForBrizziOnly,
       tableKeterangan,
       keteranganKunjungan,
+      brizziReceiptCount: brizziReceipts.length,
     },
   }
 

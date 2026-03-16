@@ -1,13 +1,29 @@
+import { createSign } from 'node:crypto'
 import { NextResponse } from 'next/server'
-import OpenAI from 'openai'
 import { validateLkmResult } from '@/lib/lkm-validation'
 
 const VISION_TIMEOUT_MS = 120_000
 const TOTAL_REQUEST_TIMEOUT_MS = 180_000
-const VISION_MODEL = 'gpt-5.1'
 const MAX_RECEIPT_IMAGES = 12
 const MAX_IMAGE_SIZE_BYTES = 8 * 1024 * 1024
 const MAX_OCR_CONTEXT_CHARS = 120_000
+const GOOGLE_TOKEN_SCOPE = 'https://www.googleapis.com/auth/cloud-platform'
+const GOOGLE_OCR_ENDPOINT = 'https://vision.googleapis.com/v1/images:annotate'
+
+type JsonObject = Record<string, unknown>
+
+type LabelPair = {
+  label: string
+  value: unknown
+  receiptIndex: number | null
+}
+
+type GoogleServiceAccount = {
+  project_id: string
+  private_key: string
+  client_email: string
+  token_uri: string
+}
 
 class TimeoutError extends Error {
   constructor(message: string) {
@@ -38,6 +54,7 @@ async function withTimeout<T>(
 
 async function getImageDataUrlsFromFormData(formData: FormData): Promise<{
   imageDataUrls: string[]
+  imageBase64List: string[]
   pageCount: number
 }> {
   const imageFiles = formData
@@ -57,6 +74,7 @@ async function getImageDataUrlsFromFormData(formData: FormData): Promise<{
   }
 
   const imageDataUrls: string[] = []
+  const imageBase64List: string[] = []
 
   for (const imageFile of imageFiles) {
     if (!imageFile.type.startsWith('image/')) {
@@ -70,10 +88,12 @@ async function getImageDataUrlsFromFormData(formData: FormData): Promise<{
     const arrayBuffer = await imageFile.arrayBuffer()
     const base64 = Buffer.from(arrayBuffer).toString('base64')
     imageDataUrls.push(`data:${imageFile.type};base64,${base64}`)
+    imageBase64List.push(base64)
   }
 
   return {
     imageDataUrls,
+    imageBase64List,
     pageCount: imageDataUrls.length,
   }
 }
@@ -86,15 +106,6 @@ function safeJsonParse(raw: string) {
     return JSON.parse(candidate)
   }
 }
-
-const SYSTEM_PROMPT_JSON =
-  'You convert PDF content into structured JSON. Always return valid JSON only.'
-const SYSTEM_PROMPT_OCR =
-  'You are an OCR engine. Return plain text only, preserving line breaks as much as possible.'
-const OCR_TEXT_INSTRUCTION = `Ekstrak seluruh teks yang terbaca dari semua image halaman.
-- Output HARUS plain text, bukan JSON/markdown.
-- Pertahankan urutan baca alami dokumen dari atas ke bawah per halaman.
-- Sertakan penanda halaman: [PAGE n] untuk setiap awal halaman.`
 
 const JSON_INSTRUCTION = `Ubah dokumen PDF berikut menjadi JSON dengan struktur:
 {
@@ -122,7 +133,8 @@ const JSON_INSTRUCTION = `Ubah dokumen PDF berikut menjadi JSON dengan struktur:
         "ref_number": string | null,
         "appr": string | null
       },
-      "amount_transaction": number | null
+      "amount_transaction": number | null,
+      "rawOcrText": string | null
     }],
     "strukRefundQr": [{
       "merchant": string | null,
@@ -165,7 +177,12 @@ const JSON_INSTRUCTION = `Ubah dokumen PDF berikut menjadi JSON dengan struktur:
       "rawOcrText": string | null
     }]
   },
-  "rawTextSample": string
+  "rawTextSample": string,
+  "lkmLabelPairs": [{
+    "label": string,
+    "value": string,
+    "receiptIndex": number | null
+  }]
 }
 
 Aturan:
@@ -190,14 +207,6 @@ Aturan:
 - "receiptIndex" diisi indeks struk di "receipts" jika label terkait struk tertentu, jika tidak isi null.
 - Jika data tidak ada, isi dengan null atau array kosong.
 - Jangan tambahkan markdown.`
-
-type JsonObject = Record<string, unknown>
-
-type LabelPair = {
-  label: string
-  value: unknown
-  receiptIndex: number | null
-}
 
 function toSnakeCaseLabel(input: string): string {
   const normalized = input
@@ -496,114 +505,307 @@ function ensureRetrievedDataShape(parsed: JsonObject): JsonObject {
   }
 }
 
-function extractOutputText(response: unknown): string {
-  const typed = response as {
-    output_text?: string
-    output?: Array<{
-      content?: Array<{
-        type?: string
-        text?: string
+function decodeDataUrl(dataUrl: string): string {
+  const base64 = dataUrl.split(',')[1]
+  if (!base64) {
+    throw new Error('Format image data URL tidak valid.')
+  }
+
+  return Buffer.from(base64, 'base64').toString('utf8')
+}
+
+function parseLabelValueLines(rawText: string) {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+
+  const labelPairs: Array<{ label: string; value: string; receiptIndex: number | null }> = []
+
+  for (const line of lines) {
+    const colonPair = line.match(/^([A-Za-z][A-Za-z0-9\s()\/.-]{2,40}):\s*(.+)$/)
+    if (colonPair) {
+      labelPairs.push({
+        label: colonPair[1].trim(),
+        value: colonPair[2].trim(),
+        receiptIndex: null,
+      })
+    }
+  }
+
+  return labelPairs
+}
+
+function parseOcrTextToJson(ocrText: string): JsonObject {
+  const lines = ocrText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+
+  const firstContentLine = lines.find((line) => !line.startsWith('[PAGE')) || null
+  const tidMatch = ocrText.match(/(?:terminal\s*id|\btid\b)\s*[:#-]?\s*([A-Z0-9-]{4,})/i)
+  const dateMatch = ocrText.match(
+    /\b(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{4}[\/-]\d{1,2}[\/-]\d{1,2})\b/,
+  )
+
+  const pages = ocrText
+    .split(/(?=\[PAGE\s+\d+\])/i)
+    .map((chunk) => chunk.trim())
+    .filter(Boolean)
+
+  const receiptPurchase: JsonObject[] = []
+  const strukRefundQr: JsonObject[] = []
+  const strukVoidBrizzi: JsonObject[] = []
+
+  pages.forEach((pageText) => {
+    const lower = pageText.toLowerCase()
+    const entry = {
+      merchant: null,
+      tid: tidMatch?.[1] ?? null,
+      date: dateMatch?.[1] ?? null,
+      time: null,
+      rawOcrText: pageText,
+    }
+
+    if (lower.includes('refund') || lower.includes('qris') || lower.includes('qr')) {
+      strukRefundQr.push(entry)
+      return
+    }
+
+    if (lower.includes('brizzi') || lower.includes('void')) {
+      strukVoidBrizzi.push(entry)
+      return
+    }
+
+    receiptPurchase.push({
+      merchant_name: firstContentLine,
+      branch_office: null,
+      merchant_address_lines: [],
+      card_type: null,
+      card_number: null,
+      sale: {
+        date: dateMatch?.[1] ?? null,
+        time: null,
+        batch: null,
+        trace_number: null,
+        ref_number: null,
+        appr: null,
+      },
+      amount_transaction: null,
+      rawOcrText: pageText,
+    })
+  })
+
+  return {
+    title: firstContentLine,
+    retrievedData: {
+      tanggalKunjungan: dateMatch?.[1] ?? null,
+      dataMerchant: {
+        merchantName: firstContentLine,
+        MID: null,
+        TID: tidMatch?.[1] ?? null,
+        Alamat: null,
+      },
+      keteranganKunjungan: null,
+      receiptPurchase,
+      strukRefundQr,
+      strukVoidBrizzi,
+    },
+    rawTextSample: ocrText.slice(0, MAX_OCR_CONTEXT_CHARS),
+    lkmLabelPairs: parseLabelValueLines(ocrText),
+  }
+}
+
+function resolveServiceAccount(): GoogleServiceAccount {
+  const rawJson = process.env.GOOGLE_VISION_SERVICE_ACCOUNT_JSON?.trim()
+
+  if (rawJson) {
+    const parsed = safeJsonParse(rawJson) as Partial<GoogleServiceAccount>
+    const projectId = String(parsed.project_id || '').trim()
+    const privateKey = String(parsed.private_key || '').replace(/\\n/g, '\n').trim()
+    const clientEmail = String(parsed.client_email || '').trim()
+    const tokenUri = String(parsed.token_uri || '').trim() || 'https://oauth2.googleapis.com/token'
+
+    if (projectId && privateKey && clientEmail) {
+      return {
+        project_id: projectId,
+        private_key: privateKey,
+        client_email: clientEmail,
+        token_uri: tokenUri,
+      }
+    }
+  }
+
+  const projectId = String(process.env.GOOGLE_VISION_PROJECT_ID || '').trim()
+  const privateKey = String(process.env.GOOGLE_VISION_PRIVATE_KEY || '')
+    .replace(/\\n/g, '\n')
+    .trim()
+  const clientEmail = String(process.env.GOOGLE_VISION_CLIENT_EMAIL || '').trim()
+  const tokenUri =
+    String(process.env.GOOGLE_VISION_TOKEN_URI || '').trim() ||
+    'https://oauth2.googleapis.com/token'
+
+  if (!projectId || !privateKey || !clientEmail) {
+    throw new Error(
+      'Konfigurasi Google Vision belum lengkap. Isi GOOGLE_VISION_SERVICE_ACCOUNT_JSON atau kombinasi GOOGLE_VISION_PROJECT_ID, GOOGLE_VISION_CLIENT_EMAIL, GOOGLE_VISION_PRIVATE_KEY.',
+    )
+  }
+
+  return {
+    project_id: projectId,
+    private_key: privateKey,
+    client_email: clientEmail,
+    token_uri: tokenUri,
+  }
+}
+
+function base64UrlEncodeJson(input: unknown): string {
+  return Buffer.from(JSON.stringify(input)).toString('base64url')
+}
+
+function signJwt(unsignedToken: string, privateKey: string): string {
+  const signer = createSign('RSA-SHA256')
+  signer.update(unsignedToken)
+  signer.end()
+  const signature = signer.sign(privateKey).toString('base64url')
+  return `${unsignedToken}.${signature}`
+}
+
+async function getGoogleAccessToken(
+  serviceAccount: GoogleServiceAccount,
+): Promise<string> {
+  const now = Math.floor(Date.now() / 1000)
+  const header = { alg: 'RS256', typ: 'JWT' }
+  const payload = {
+    iss: serviceAccount.client_email,
+    scope: GOOGLE_TOKEN_SCOPE,
+    aud: serviceAccount.token_uri,
+    iat: now,
+    exp: now + 3600,
+  }
+
+  const unsignedToken = `${base64UrlEncodeJson(header)}.${base64UrlEncodeJson(payload)}`
+  const jwt = signJwt(unsignedToken, serviceAccount.private_key)
+
+  const body = new URLSearchParams({
+    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    assertion: jwt,
+  })
+
+  const response = await fetch(serviceAccount.token_uri, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body,
+  })
+
+  if (!response.ok) {
+    const rawError = await response.text()
+    throw new Error(`Gagal mendapatkan access token Google: ${rawError}`)
+  }
+
+  const json = (await response.json()) as { access_token?: string }
+  const accessToken = String(json.access_token || '').trim()
+
+  if (!accessToken) {
+    throw new Error('Access token Google kosong.')
+  }
+
+  return accessToken
+}
+
+async function runGoogleVisionOcr(
+  imageBase64List: string[],
+  accessToken: string,
+): Promise<string[]> {
+  const pageResults: string[] = []
+
+  for (const base64 of imageBase64List) {
+    const response = await fetch(GOOGLE_OCR_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        requests: [
+          {
+            image: {
+              content: base64,
+            },
+            features: [
+              {
+                type: 'DOCUMENT_TEXT_DETECTION',
+              },
+            ],
+          },
+        ],
+      }),
+    })
+
+    if (!response.ok) {
+      const rawError = await response.text()
+      throw new Error(`Google Vision OCR gagal: ${rawError}`)
+    }
+
+    const json = (await response.json()) as {
+      responses?: Array<{
+        error?: { message?: string }
+        fullTextAnnotation?: { text?: string }
+        textAnnotations?: Array<{ description?: string }>
       }>
-    }>
+    }
+
+    const result = json.responses?.[0]
+    if (result?.error?.message) {
+      throw new Error(`Google Vision OCR error: ${result.error.message}`)
+    }
+
+    const text =
+      result?.fullTextAnnotation?.text || result?.textAnnotations?.[0]?.description || ''
+    pageResults.push(text.trim())
   }
 
-  if (typeof typed.output_text === 'string' && typed.output_text.trim()) {
-    return typed.output_text
+  return pageResults
+}
+
+async function extractFullOcrTextFromGoogle(
+  imageBase64List: string[],
+): Promise<string> {
+  const serviceAccount = resolveServiceAccount()
+  const accessToken = await getGoogleAccessToken(serviceAccount)
+  const pages = await runGoogleVisionOcr(imageBase64List, accessToken)
+
+  const merged = pages
+    .map((pageText, index) => {
+      const content = pageText || '(tidak ada teks terbaca)'
+      return `[PAGE ${index + 1}]\n${content}`
+    })
+    .join('\n\n')
+    .trim()
+
+  if (!merged) {
+    throw new Error('Google Vision tidak mengembalikan teks OCR.')
   }
 
-  const chunks =
-    typed.output
-      ?.flatMap((item) => item.content || [])
-      .filter(
-        (part) => part.type === 'output_text' && typeof part.text === 'string',
-      )
-      .map((part) => part.text || '') || []
-
-  return chunks.join('\n').trim()
+  return merged
 }
 
 async function parseImagesWithVision(
-  client: OpenAI,
   imageDataUrls: string[],
   fullOcrText: string,
 ): Promise<Record<string, unknown>> {
-  const imageParts = imageDataUrls.map((imageUrl) => ({
-    type: 'input_image' as const,
-    image_url: imageUrl,
-    detail: 'auto' as const,
-  }))
+  const hasJsonPayload = imageDataUrls.length === 1 && imageDataUrls[0].startsWith('data:text/plain;base64,')
 
-  const ocrContext = fullOcrText.slice(0, MAX_OCR_CONTEXT_CHARS)
-
-  const response = await client.responses.create(
-    {
-      model: VISION_MODEL,
-      input: [
-        {
-          role: 'system',
-          content: [{ type: 'input_text', text: SYSTEM_PROMPT_JSON }],
-        },
-        {
-          role: 'user',
-          content: [
-            { type: 'input_text', text: JSON_INSTRUCTION },
-            {
-              type: 'input_text',
-              text: `Konteks OCR full text (gunakan sebagai referensi utama):\n${ocrContext}`,
-            },
-            ...imageParts,
-          ],
-        },
-      ],
-    },
-    { timeout: VISION_TIMEOUT_MS },
-  )
-
-  const rawOutput = extractOutputText(response)
-  if (!rawOutput) {
-    throw new Error('OpenAI tidak mengembalikan output.')
+  if (hasJsonPayload) {
+    const raw = decodeDataUrl(imageDataUrls[0])
+    const parsed = safeJsonParse(raw) as JsonObject
+    return ensureRetrievedDataShape(enrichParsedWithLkmFields(parsed))
   }
 
-  const parsed = safeJsonParse(rawOutput) as JsonObject
+  const parsed = parseOcrTextToJson(fullOcrText)
   return ensureRetrievedDataShape(enrichParsedWithLkmFields(parsed))
-}
-
-async function extractFullOcrText(
-  client: OpenAI,
-  imageDataUrls: string[],
-): Promise<string> {
-  const imageParts = imageDataUrls.map((imageUrl) => ({
-    type: 'input_image' as const,
-    image_url: imageUrl,
-    detail: 'auto' as const,
-  }))
-
-  const response = await client.responses.create(
-    {
-      model: VISION_MODEL,
-      input: [
-        {
-          role: 'system',
-          content: [{ type: 'input_text', text: SYSTEM_PROMPT_OCR }],
-        },
-        {
-          role: 'user',
-          content: [
-            { type: 'input_text', text: OCR_TEXT_INSTRUCTION },
-            ...imageParts,
-          ],
-        },
-      ],
-    },
-    { timeout: VISION_TIMEOUT_MS },
-  )
-
-  const rawText = extractOutputText(response)
-  if (!rawText) {
-    throw new Error('OpenAI tidak mengembalikan teks OCR.')
-  }
-
-  return rawText
 }
 
 export async function POST(request: Request) {
@@ -614,41 +816,34 @@ export async function POST(request: Request) {
       'Request timeout saat membaca form data.',
     )
 
-    const apiKey = String(formData.get('apiKey') || '').trim()
-    if (!apiKey) {
-      return NextResponse.json(
-        { error: 'API key OpenAI wajib diisi.' },
-        { status: 400 },
-      )
-    }
-
-    const { imageDataUrls, pageCount } = await withTimeout(
+    const { imageDataUrls, imageBase64List, pageCount } = await withTimeout(
       getImageDataUrlsFromFormData(formData),
       TOTAL_REQUEST_TIMEOUT_MS,
       'Timeout saat membaca image dari frontend.',
     )
 
-    const client = new OpenAI({ apiKey })
     const ocrText = await withTimeout(
-      extractFullOcrText(client, imageDataUrls),
-      VISION_TIMEOUT_MS + 15_000,
-      'Timeout saat ekstraksi OCR full text.',
+      extractFullOcrTextFromGoogle(imageBase64List),
+      VISION_TIMEOUT_MS + 20_000,
+      'Timeout saat ekstraksi OCR full text via Google Vision.',
     )
+
     const parsed = await withTimeout(
-      parseImagesWithVision(client, imageDataUrls, ocrText),
-      VISION_TIMEOUT_MS + 15_000,
-      'Timeout saat memproses OCR/OpenAI. Coba ulang dalam beberapa saat.',
+      parseImagesWithVision(imageDataUrls, ocrText),
+      VISION_TIMEOUT_MS,
+      'Timeout saat memproses hasil OCR.',
     )
     const validation = validateLkmResult(parsed)
 
     return NextResponse.json({
       source: 'upload',
-      parseMode: 'frontend_pdf_to_image_vision',
+      parseMode: 'frontend_pdf_to_image_google_vision',
       pageCount,
       textLength: ocrText.length,
       ocrText,
       result: parsed,
       validation,
+      parserInstruction: JSON_INSTRUCTION,
     })
   } catch (error) {
     const message =

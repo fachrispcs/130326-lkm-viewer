@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import Image from "next/image";
 
 type ApiResponse = {
@@ -62,7 +62,6 @@ function deriveOcrText(result: Record<string, unknown>): string {
   return textParts.join("\n\n").trim();
 }
 
-const SESSION_STORAGE_KEY = "openai_api_key";
 const MAX_RENDER_PAGES = 12;
 const PDF_RENDER_SCALE = 1.4;
 
@@ -222,54 +221,12 @@ function selectEvidencePageIndexes(
 }
 
 export default function Home() {
-  const [apiKeyInput, setApiKeyInput] = useState("");
-  const [apiKey, setApiKey] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [data, setData] = useState<ApiResponse | null>(null);
   const [evidencePreviewUrls, setEvidencePreviewUrls] = useState<string[]>([]);
   const [pdfPageTexts, setPdfPageTexts] = useState<string[]>([]);
-
-  useEffect(() => {
-    const savedApiKey = sessionStorage.getItem(SESSION_STORAGE_KEY) || "";
-    if (savedApiKey) {
-      setApiKey(savedApiKey);
-      setApiKeyInput(savedApiKey);
-    }
-  }, []);
-
-  const keyConfigured = Boolean(apiKey);
-
-  const apiKeyPreview = useMemo(() => {
-    if (!apiKey) return "";
-    if (apiKey.length < 10) return "********";
-    return `${apiKey.slice(0, 6)}...${apiKey.slice(-4)}`;
-  }, [apiKey]);
-
-  const saveApiKey = () => {
-    const cleaned = apiKeyInput.trim();
-    if (!cleaned) {
-      setError("API key OpenAI wajib diisi.");
-      return;
-    }
-
-    sessionStorage.setItem(SESSION_STORAGE_KEY, cleaned);
-    setApiKey(cleaned);
-    setError("");
-  };
-
-  const resetApiKey = () => {
-    sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    setApiKey("");
-    setApiKeyInput("");
-    setData(null);
-    setPdfPageTexts([]);
-    setEvidencePreviewUrls((previous) => {
-      previous.forEach((url) => URL.revokeObjectURL(url));
-      return [];
-    });
-  };
 
   useEffect(() => {
     return () => {
@@ -279,11 +236,6 @@ export default function Home() {
 
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-
-    if (!apiKey) {
-      setError("Simpan API key OpenAI dulu sebelum proses PDF.");
-      return;
-    }
 
     if (!file) {
       setError("Pilih file PDF dulu.");
@@ -303,7 +255,6 @@ export default function Home() {
       });
 
       const formData = new FormData();
-      formData.append("apiKey", apiKey);
       imageFiles.forEach((imageFile) => {
         formData.append("receiptImages", imageFile);
       });
@@ -333,49 +284,14 @@ export default function Home() {
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
           <h1 className="text-2xl font-bold text-slate-900">PDF OCR LKM Validator</h1>
           <p className="mt-2 text-sm text-slate-600">
-            PDF akan diubah jadi image di browser, lalu image diproses OCR OpenAI untuk
+            PDF akan diubah jadi image di browser, lalu image diproses OCR Google Vision untuk
             menghasilkan JSON dan validasi LKM.
           </p>
-
-          {!keyConfigured ? (
-            <div className="mt-5 rounded-xl border border-amber-200 bg-amber-50 p-4">
-              <p className="text-sm font-medium text-amber-900">
-                Sesi pertama: masukkan API key OpenAI dulu.
-              </p>
-              <div className="mt-3 flex flex-col gap-3 sm:flex-row">
-                <input
-                  type="password"
-                  placeholder="sk-..."
-                  className="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-amber-500"
-                  value={apiKeyInput}
-                  onChange={(event) => setApiKeyInput(event.target.value)}
-                />
-                <button
-                  type="button"
-                  onClick={saveApiKey}
-                  className="rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700"
-                >
-                  Simpan Key
-                </button>
-              </div>
-              <p className="mt-2 text-xs text-amber-800">
-                API key disimpan hanya di session browser ini.
-              </p>
-            </div>
-          ) : (
-            <div className="mt-5 flex flex-wrap items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4">
-              <p className="text-sm text-emerald-900">
-                API key aktif: <span className="font-semibold">{apiKeyPreview}</span>
-              </p>
-              <button
-                type="button"
-                onClick={resetApiKey}
-                className="rounded-lg border border-emerald-700 px-3 py-1 text-sm text-emerald-800 hover:bg-emerald-100"
-              >
-                Ganti API Key
-              </button>
-            </div>
-          )}
+          <div className="mt-5 rounded-xl border border-cyan-200 bg-cyan-50 p-4">
+            <p className="text-sm text-cyan-900">
+              OCR dijalankan di server menggunakan service account Google Vision.
+            </p>
+          </div>
         </section>
 
         <form
@@ -398,7 +314,7 @@ export default function Home() {
 
           <button
             type="submit"
-            disabled={loading || !keyConfigured}
+            disabled={loading}
             className="mt-5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {loading ? "Konversi PDF ke image + OCR..." : "Konversi ke JSON"}
