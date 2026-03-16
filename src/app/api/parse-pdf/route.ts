@@ -4,7 +4,7 @@ import { validateLkmResult } from '@/lib/lkm-validation'
 
 const VISION_TIMEOUT_MS = 120_000
 const TOTAL_REQUEST_TIMEOUT_MS = 180_000
-const VISION_MODEL = 'gpt-4.1'
+const VISION_MODEL = 'gpt-5.1'
 const MAX_RECEIPT_IMAGES = 12
 const MAX_IMAGE_SIZE_BYTES = 8 * 1024 * 1024
 const MAX_OCR_CONTEXT_CHARS = 120_000
@@ -385,6 +385,26 @@ function ensureRetrievedDataShape(parsed: JsonObject): JsonObject {
   }
 
   const normalizeReceiptPurchaseItem = (value: unknown): JsonObject => {
+    if (typeof value === 'string') {
+      return {
+        merchant_name: null,
+        branch_office: null,
+        merchant_address_lines: [],
+        card_type: null,
+        card_number: null,
+        sale: {
+          date: null,
+          time: null,
+          batch: null,
+          trace_number: null,
+          ref_number: null,
+          appr: null,
+        },
+        amount_transaction: null,
+        rawOcrText: value.trim() || null,
+      }
+    }
+
     const item =
       value && typeof value === 'object' && !Array.isArray(value)
         ? (value as JsonObject)
@@ -409,6 +429,7 @@ function ensureRetrievedDataShape(parsed: JsonObject): JsonObject {
         appr: asNullableString(rawSale.appr),
       },
       amount_transaction: asNullableNumber(item.amount_transaction),
+      rawOcrText: asNullableString(item.rawOcrText),
     }
   }
 
@@ -432,6 +453,15 @@ function ensureRetrievedDataShape(parsed: JsonObject): JsonObject {
   }
 
   const normalizeGenericReceipt = (value: unknown): JsonObject => {
+    if (typeof value === 'string') {
+      return {
+        date: null,
+        tid: null,
+        terminal_id: null,
+        rawOcrText: value.trim() || null,
+      }
+    }
+
     const item =
       value && typeof value === 'object' && !Array.isArray(value)
         ? (value as JsonObject)
@@ -459,7 +489,9 @@ function ensureRetrievedDataShape(parsed: JsonObject): JsonObject {
       keteranganKunjungan: asNullableString(rawRetrieved.keteranganKunjungan),
       receiptPurchase: normalizeReceiptPurchase(rawRetrieved.receiptPurchase),
       strukRefundQr: normalizeGenericReceiptArray(rawRetrieved.strukRefundQr),
-      strukVoidBrizzi: normalizeGenericReceiptArray(rawRetrieved.strukVoidBrizzi),
+      strukVoidBrizzi: normalizeGenericReceiptArray(
+        rawRetrieved.strukVoidBrizzi,
+      ),
     },
   }
 }
@@ -556,7 +588,10 @@ async function extractFullOcrText(
         },
         {
           role: 'user',
-          content: [{ type: 'input_text', text: OCR_TEXT_INSTRUCTION }, ...imageParts],
+          content: [
+            { type: 'input_text', text: OCR_TEXT_INSTRUCTION },
+            ...imageParts,
+          ],
         },
       ],
     },

@@ -47,7 +47,7 @@ type GenericReceipt = {
   rawOcrText?: string | null
 }
 
-const KEYWORD_REGEX = /\b(jarak\s+jauh|online|remote)\b/i
+const VISIT_KEYWORDS = ['jarak jauh', 'online', 'remote']
 
 function asString(value: unknown): string | null {
   if (typeof value !== 'string') return null
@@ -241,6 +241,45 @@ function getKeteranganKunjungan(result: JsonObject): string {
   return ''
 }
 
+function getTableKeterangan(result: JsonObject): string {
+  const lkmFields =
+    result.lkmFields && typeof result.lkmFields === 'object'
+      ? (result.lkmFields as Record<string, unknown>)
+      : {}
+
+  const keys = ['keterangan', 'tabel_keterangan', 'table_keterangan']
+  for (const key of keys) {
+    const value = lkmFields[key]
+
+    if (Array.isArray(value)) {
+      const texts = value
+        .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+        .map((entry) => entry.trim())
+      if (texts.length > 0) return texts.join(' ')
+    }
+
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim()
+    }
+  }
+
+  return ''
+}
+
+function hasVisitKeyword(text: string): boolean {
+  const normalized = text.toLowerCase().replace(/\s+/g, ' ').trim()
+  if (!normalized) return false
+
+  return VISIT_KEYWORDS.some((keyword) => normalized.includes(keyword))
+}
+
+function hasAllVisitKeywords(text: string): boolean {
+  const normalized = text.toLowerCase().replace(/\s+/g, ' ').trim()
+  if (!normalized) return false
+
+  return VISIT_KEYWORDS.every((keyword) => normalized.includes(keyword))
+}
+
 function collectCardSales(result: JsonObject): ReceiptSale[] {
   const retrieved =
     result.retrievedData && typeof result.retrievedData === 'object'
@@ -249,8 +288,33 @@ function collectCardSales(result: JsonObject): ReceiptSale[] {
 
   if (!Array.isArray(retrieved.receiptPurchase)) return []
   return retrieved.receiptPurchase.filter(
-    (entry): entry is ReceiptSale => Boolean(entry && typeof entry === 'object' && !Array.isArray(entry)),
+    (entry): entry is ReceiptSale =>
+      Boolean(
+        entry &&
+          typeof entry === 'object' &&
+          !Array.isArray(entry) &&
+          isMeaningfulCardSale(entry as ReceiptSale),
+      ),
   )
+}
+
+function isMeaningfulCardSale(entry: ReceiptSale): boolean {
+  const date = asString(entry.sale?.date)
+  const amount = asNumber(entry.amount_transaction)
+  const rawText = (asString(entry.rawOcrText) || '').toLowerCase()
+  const hasBrizziSignals = /(info|fo|void)?\s*saldo\s+brizzi/.test(rawText)
+  const hasSaleSignals =
+    Boolean(date) ||
+    amount !== null ||
+    /\bsale\b/.test(rawText) ||
+    /\b(debit|credit|amount\s+transaction|jumlah\s+transaksi)\b/.test(rawText)
+
+  // Jangan salah klasifikasi struk saldo Brizzi sebagai transaksi Sale kartu.
+  if (hasBrizziSignals && !/\bsale\b/.test(rawText)) {
+    return false
+  }
+
+  return hasSaleSignals
 }
 
 function collectQrisReceipts(result: JsonObject): GenericReceipt[] {
@@ -351,6 +415,16 @@ function hasMeaningfulReceiptData(
 function isMeaningfulQrisReceipt(receipt: GenericReceipt): boolean {
   const merchantText = (asString(receipt.merchant) || '').toLowerCase()
   const rawText = (asString(receipt.rawOcrText) || '').toLowerCase()
+  const paymentMethodText = (asString(receipt.paymentMethod) || '').toLowerCase()
+  const combined = `${merchantText} ${paymentMethodText} ${rawText}`.trim()
+  const hasQrisSignal =
+    /\bqris\b/.test(combined) ||
+    /\bqr(?:\s|-)?pay\b/.test(combined) ||
+    /\bpayment\s+qris\b/.test(combined)
+
+  if (!hasQrisSignal) {
+    return false
+  }
 
   // Beberapa struk QRIS menggunakan judul "QRIS PAY".
   if (merchantText.includes('qris pay') || rawText.includes('qris pay')) {
@@ -364,6 +438,15 @@ function isMeaningfulQrisReceipt(receipt: GenericReceipt): boolean {
 }
 
 function isMeaningfulBrizziReceipt(receipt: GenericReceipt): boolean {
+  const merchantText = (asString(receipt.merchant) || '').toLowerCase()
+  const rawText = (asString(receipt.rawOcrText) || '').toLowerCase()
+  const combined = `${merchantText} ${rawText}`.trim()
+
+  // OCR bisa kehilangan huruf awal karena tertimpa logo (contoh: "FO SALDO BRIZZI").
+  if (/(?:info|fo)\s+saldo\s+brizzi/.test(combined) || /saldo\s+brizzi/.test(combined)) {
+    return true
+  }
+
   return hasMeaningfulReceiptData(receipt, [
     /^\s*struk\s+void\s+brizzi\s*$/i,
     /^\s*brizzi\s*$/i,
@@ -393,7 +476,12 @@ function collectTransactionDates(
 export function validateLkmResult(result: JsonObject): ValidationResult {
   const merchant = getMerchantData(result)
   const keteranganKunjungan = getKeteranganKunjungan(result)
-  const hasKeyword = KEYWORD_REGEX.test(keteranganKunjungan)
+  const tableKeterangan = getTableKeterangan(result)
+  const hasKeyword = hasVisitKeyword(keteranganKunjungan)
+  const hasAllVisitKeyword = hasAllVisitKeywords(keteranganKunjungan)
+  const hasKeywordInKeteranganKunjungan = hasVisitKeyword(keteranganKunjungan)
+  const hasKeywordInTableKeterangan = hasVisitKeyword(tableKeterangan)
+  const hasKeywordForBrizziOnly = hasKeywordInKeteranganKunjungan || hasKeywordInTableKeterangan
 
   const cardSales = collectCardSales(result)
   const qrisReceipts = collectQrisReceipts(result)
@@ -431,24 +519,30 @@ export function validateLkmResult(result: JsonObject): ValidationResult {
   }
 
   const hasCardSaleRp6 = cardSales.some((entry) => isRp6(entry.amount_transaction))
-  const allowedByException = (isQrisOnly || isBrizziOnly) && hasKeyword
+  const allowedByQrisKeyword = hasQrisTransactions && hasKeyword
+  const allowedByBrizziOnly = isBrizziOnly
 
-  const rule2Passed = hasCardSaleRp6 || allowedByException
+  const rule2Passed = hasCardSaleRp6 || allowedByQrisKeyword || allowedByBrizziOnly
   const rule2: ValidationRuleResult = {
     ruleCode: 'R2_CARD_RP6_OR_EXCEPTION',
-    title: 'Ada transaksi kartu sale Rp6 (kecuali QRIS-only/Brizzi-only sesuai ketentuan)',
+    title: 'Ada transaksi kartu sale Rp6, atau QRIS PAY ber-keyword, atau Brizzi-only',
     passed: rule2Passed,
     reason: rule2Passed
       ? hasCardSaleRp6
         ? 'Transaksi kartu sale Rp6 ditemukan.'
-        : 'Pengecualian berlaku: transaksi only non-kartu dengan keyword keterangan kunjungan.'
-      : 'Tidak ditemukan transaksi kartu sale Rp6 dan syarat pengecualian tidak terpenuhi.',
+        : allowedByBrizziOnly
+        ? 'Dokumen hanya berisi struk Info Saldo BRIZZI, sehingga rule ini dianggap lolos.'
+        : 'QRIS PAY diperbolehkan untuk nominal Rp6 maupun nominal lain karena keyword kunjungan ditemukan.'
+      : 'Tidak ditemukan transaksi kartu sale Rp6, QRIS PAY belum memenuhi syarat keyword, dan dokumen bukan Brizzi-only.',
     evidence: {
       cardAmounts: cardSales.map((entry) => asNumber(entry.amount_transaction)),
       hasCardSaleRp6,
-      isQrisOnly,
+      hasQrisTransactions,
+      allowedByQrisKeyword,
       isBrizziOnly,
+      allowedByBrizziOnly,
       hasKeyword,
+      keteranganKunjungan,
     },
   }
 
@@ -485,48 +579,49 @@ export function validateLkmResult(result: JsonObject): ValidationResult {
   }
 
   const hasCardAndQrisTogether = hasCardTransactions && hasQrisTransactions
-  const rule4Passed = hasCardAndQrisTogether
-    ? false
-    : !hasQrisTransactions || hasKeyword
+  const rule4Passed = !isQrisOnly || hasAllVisitKeyword
   const rule4: ValidationRuleResult = {
     ruleCode: 'R4_QRIS_REQUIRES_KEYWORD',
     title:
-      'Tidak boleh melampirkan struk QRIS jika ada Sale kartu; QRIS-only wajib keyword',
+      'QRIS-only (QRIS PAY) wajib memuat keyword jarak jauh, remote, online',
     passed: rule4Passed,
     reason: rule4Passed
-      ? hasCardTransactions
-        ? 'Tidak ada QRIS saat transaksi Sale kartu, sesuai ketentuan.'
-        : hasQrisTransactions
-        ? 'QRIS ada dan keyword ditemukan pada keterangan kunjungan.'
-        : 'Tidak ada transaksi QRIS.'
-      : hasCardAndQrisTogether
-      ? 'Ada Sale kartu dan struk QRIS dilampirkan bersamaan. Lampiran QRIS tidak diperbolehkan pada kondisi ini.'
-      : 'Transaksi QRIS ditemukan namun keyword tidak ada pada keterangan kunjungan.',
+      ? isQrisOnly
+        ? 'Dokumen QRIS-only dan seluruh keyword wajib (jarak jauh, remote, online) ditemukan pada keterangan kunjungan.'
+        : hasCardAndQrisTogether
+        ? 'Dokumen memuat Sale kartu dan QRIS. Rule keyword QRIS-only tidak diterapkan.'
+        : 'Dokumen bukan kasus QRIS-only.'
+      : 'Dokumen QRIS-only, namun keterangan kunjungan belum memuat seluruh keyword wajib: jarak jauh, remote, online.',
     evidence: {
+      isQrisOnly,
       hasCardAndQrisTogether,
       hasCardTransactions,
       hasQrisTransactions,
-      hasKeyword,
+      hasAllVisitKeyword,
       keteranganKunjungan,
+      requiredKeywords: VISIT_KEYWORDS,
     },
   }
 
-  const rule5Passed = !isBrizziOnly || hasKeyword
+  const rule5Passed = !isBrizziOnly || hasKeywordForBrizziOnly
   const rule5: ValidationRuleResult = {
     ruleCode: 'R5_BRIZZI_ONLY_REQUIRES_KEYWORD',
-    title: 'Lampiran info saldo Brizzi saja hanya boleh jika ada keyword',
+    title: 'Brizzi-only wajib keyword di tabel keterangan atau keterangan kunjungan',
     passed: rule5Passed,
     reason: rule5Passed
       ? isBrizziOnly
-        ? 'Brizzi-only disertai keyword keterangan kunjungan.'
+        ? 'Brizzi-only disertai keyword pada tabel keterangan atau keterangan kunjungan.'
         : 'Dokumen bukan kasus Brizzi-only.'
-      : 'Brizzi-only tanpa keyword pada keterangan kunjungan.',
+      : 'Brizzi-only tanpa keyword (jarak jauh/remote/online) pada tabel keterangan maupun keterangan kunjungan.',
     evidence: {
       isBrizziOnly,
-      hasKeyword,
+      hasKeywordInKeteranganKunjungan,
+      hasKeywordInTableKeterangan,
+      hasKeywordForBrizziOnly,
       hasCardTransactions,
       hasQrisTransactions,
       hasBrizziTransactions,
+      tableKeterangan,
       keteranganKunjungan,
     },
   }
