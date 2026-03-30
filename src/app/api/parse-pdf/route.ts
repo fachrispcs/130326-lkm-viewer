@@ -536,6 +536,343 @@ function parseLabelValueLines(rawText: string) {
   return labelPairs
 }
 
+function normalizeTidValue(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const normalized = value
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '')
+    .trim()
+
+  if (!normalized) return null
+  if (!/[0-9]/.test(normalized)) return null
+  if (normalized.length < 6 || normalized.length > 20) return null
+  return normalized
+}
+
+function extractFirstTidFromText(rawText: string): string | null {
+  const regex = /(?:terminal\s*id|\btid\b)\s*[:#-]?\s*([A-Z0-9-]{4,})/gi
+  let match: RegExpExecArray | null = regex.exec(rawText)
+
+  while (match) {
+    const tid = normalizeTidValue(match[1] ?? null)
+    if (tid) return tid
+    match = regex.exec(rawText)
+  }
+
+  return null
+}
+
+function extractHeaderTidFromOcrText(ocrText: string): string | null {
+  const lower = ocrText.toLowerCase()
+  const dataMerchantIndex = lower.indexOf('data merchant')
+
+  if (dataMerchantIndex >= 0) {
+    const dataMerchantBlock = ocrText.slice(dataMerchantIndex, dataMerchantIndex + 3500)
+    const fromBlock = extractFirstTidFromText(dataMerchantBlock)
+    if (fromBlock) return fromBlock
+  }
+
+  return extractFirstTidFromText(ocrText)
+}
+
+function parseCurrencyLikeNumber(raw: string): number | null {
+  const cleaned = raw.replace(/[^0-9,.-]/g, '').trim()
+  if (!cleaned) return null
+
+  const lastComma = cleaned.lastIndexOf(',')
+  const lastDot = cleaned.lastIndexOf('.')
+  let candidate = cleaned
+
+  if (lastComma >= 0 && lastDot >= 0) {
+    candidate =
+      lastComma > lastDot
+        ? cleaned.replace(/\./g, '').replace(',', '.')
+        : cleaned.replace(/,/g, '')
+  } else if (lastComma >= 0) {
+    const decimalDigits = cleaned.length - lastComma - 1
+    candidate =
+      decimalDigits > 0 && decimalDigits <= 2
+        ? cleaned.replace(',', '.')
+        : cleaned.replace(/,/g, '')
+  }
+
+  const parsed = Number(candidate)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function normalizeCommonOcrLookalikes(text: string): string {
+  return text
+    .replace(/[Аа]/g, 'A')
+    .replace(/[Рр]/g, 'P')
+    .replace(/[Вв]/g, 'B')
+    .replace(/[Іі]/g, 'I')
+    .replace(/[Оо]/g, 'O')
+    .replace(/[Ѕѕ]/g, 'S')
+    .replace(/[Бб]/g, '6')
+}
+
+function parseRp6LikeToken(token: string): number | null {
+  const normalized = token.toUpperCase().replace(/[^A-Z0-9]/g, '')
+  if (!normalized) return null
+
+  if (/^(?:RP|AP)?0*6$/.test(normalized)) return 6
+  if (/^(?:ARB|APB)$/.test(normalized)) return 6
+
+  return null
+}
+
+function extractAmountTransactionFromText(rawText: string): number | null {
+  const normalized = rawText.replace(/\r/g, '\n')
+  const normalizedLookalike = normalizeCommonOcrLookalikes(normalized)
+  const variants = [...new Set([normalized, normalizedLookalike])]
+
+  const labelledPatterns = [
+    /(?:amount\s*transaction|jumlah\s*transaksi|nominal)\s*[:=]?\s*(?:rp|idr)?\s*([0-9][0-9.,]*)/i,
+    /(?:amount|total)\s*[:=]?\s*(?:rp|idr)\s*([0-9][0-9.,]*)/i,
+  ]
+
+  for (const variant of variants) {
+    for (const pattern of labelledPatterns) {
+      const match = variant.match(pattern)
+      if (match?.[1]) {
+        const amount = parseCurrencyLikeNumber(match[1])
+        if (amount !== null) return amount
+      }
+    }
+  }
+
+  for (const variant of variants) {
+    const amountTokenMatch = variant.match(
+      /(?:amount\s*transaction|amount)\s*[:=]?\s*([A-Z0-9]{1,8})\b/i,
+    )
+    if (amountTokenMatch?.[1]) {
+      const rp6Like = parseRp6LikeToken(amountTokenMatch[1])
+      if (rp6Like !== null) return rp6Like
+    }
+  }
+
+  const hasReceiptContext =
+    /\b(terminal\s*id|merchant\s*id|trace|appr|batch|ref(?:f)?\s*no|card\s*type|void\s+sale|struk)\b/i.test(
+      normalized,
+    )
+  if (!hasReceiptContext) return null
+
+  for (const variant of variants) {
+    const rpMatches = [...variant.matchAll(/\b(?:rp|idr)\s*([0-9][0-9.,]*)/gi)]
+    for (const match of rpMatches) {
+      const amount = parseCurrencyLikeNumber(match[1] ?? '')
+      if (amount !== null) return amount
+    }
+  }
+
+  return null
+}
+
+function isLikelyLkmFormPage(rawText: string): boolean {
+  const lower = rawText.toLowerCase()
+  const hasLkmSignals =
+    /\blaporan\s+kunjungan\s+merchant\b/.test(lower) ||
+    /\bpengecekan\/aktivitas\/informasi\b/.test(lower) ||
+    /\bdata\s+merchant\b/.test(lower) ||
+    /\bketerangan\s+kunjungan\b/.test(lower)
+
+  if (!hasLkmSignals) return false
+
+  const hasReceiptSignals =
+    /\b(terminal\s*id|merchant\s*id|trace|appr|batch|ref(?:f)?\s*no|card\s*type|void\s+sale|struk)\b/.test(
+      lower,
+    )
+
+  return !hasReceiptSignals
+}
+
+function isLikelyQrisReceiptText(rawText: string): boolean {
+  const lower = rawText.toLowerCase()
+  if (/(?:info|fo|ufo)\s+saldo\s+brizz[a-z0-9]*/.test(lower)) return false
+
+  return (
+    /\bqris\s*pay\b/.test(lower) ||
+    /\bqr(?:\s|-)?pay\b/.test(lower) ||
+    /\bpayment\s+qris\b/.test(lower) ||
+    /\bstruk\s+refund\s+qr(?:is)?\b/.test(lower) ||
+    /\brefund\s+qr(?:is)?\b/.test(lower)
+  )
+}
+
+function isLikelyBrizziReceiptText(rawText: string): boolean {
+  const lower = rawText.toLowerCase()
+  return (
+    /\bstruk\s+void\s+brizzi\b/.test(lower) ||
+    /\binfo\s+saldo\s+brizzi\b/.test(lower) ||
+    /\bvoid\s+brizzi\b/.test(lower) ||
+    /\b(?:info|fo|ufo)\s+saldo\s+brizz[a-z0-9]*\b/.test(lower) ||
+    /\bsaldo\s+brizz[a-z0-9]*\b/.test(lower)
+  )
+}
+
+function isLikelyCardPurchaseReceiptText(rawText: string): boolean {
+  const lower = rawText.toLowerCase()
+
+  const hasLkmSignals =
+    /\blaporan\s+kunjungan\s+merchant\b/.test(lower) ||
+    /\bpengecekan\/aktivitas\/informasi\b/.test(lower) ||
+    /\bdata\s+merchant\b/.test(lower) ||
+    /\bketerangan\s+kunjungan\b/.test(lower)
+
+  const hasStrongReceiptSignals =
+    /\b(terminal\s*id|merchant\s*id|trace|appr|batch|ref(?:f)?\s*no|card\s*type|amount|void\s+sale)\b/.test(
+      lower,
+    )
+
+  const hasSaleSignal = /\bsale\b/.test(lower)
+
+  if (hasLkmSignals && !hasStrongReceiptSignals) {
+    return false
+  }
+
+  return hasStrongReceiptSignals && hasSaleSignal
+}
+
+function extractTransactionDateFromText(rawText: string): string | null {
+  const text = rawText.replace(/\r/g, '\n')
+  const nowYear = new Date().getFullYear()
+  const monthMap: Record<string, number> = {
+    jan: 1,
+    january: 1,
+    feb: 2,
+    february: 2,
+    mar: 3,
+    march: 3,
+    apr: 4,
+    april: 4,
+    may: 5,
+    mei: 5,
+    jun: 6,
+    june: 6,
+    jul: 7,
+    july: 7,
+    aug: 8,
+    agu: 8,
+    august: 8,
+    sep: 9,
+    september: 9,
+    oct: 10,
+    october: 10,
+    okt: 10,
+    nov: 11,
+    november: 11,
+    dec: 12,
+    december: 12,
+    des: 12,
+    januari: 1,
+    februari: 2,
+    maret: 3,
+    juni: 6,
+    juli: 7,
+    agustus: 8,
+    oktober: 10,
+    desember: 12,
+  }
+
+  const toYear = (value: number): number => (value < 100 ? 2000 + value : value)
+  const isPlausibleYear = (year: number): boolean => year >= 2000 && year <= nowYear + 1
+
+  type Candidate = { day: number; month: number; year: number | null }
+
+  const candidates: Candidate[] = []
+
+  for (const match of text.matchAll(/\b(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})\b/g)) {
+    candidates.push({
+      year: toYear(Number(match[1])),
+      month: Number(match[2]),
+      day: Number(match[3]),
+    })
+  }
+
+  for (const match of text.matchAll(/\b(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})\b/g)) {
+    candidates.push({
+      day: Number(match[1]),
+      month: Number(match[2]),
+      year: toYear(Number(match[3])),
+    })
+  }
+
+  for (const match of text.matchAll(
+    /\b(\d{1,2})\s+(jan|january|feb|february|mar|march|apr|april|mei|may|jun|june|jul|july|aug|agu|august|sep|september|oct|october|okt|nov|november|dec|december|des|januari|februari|maret|juni|juli|agustus|oktober|desember)\s+(\d{2,4})\b/gi,
+  )) {
+    candidates.push({
+      day: Number(match[1]),
+      month: monthMap[String(match[2]).toLowerCase()],
+      year: toYear(Number(match[3])),
+    })
+  }
+
+  for (const match of text.matchAll(/\b(\d{1,2})[\/-](\d{1,2})\s+\d{1,2}:\d{2}(?::\d{2})?\b/g)) {
+    candidates.push({
+      day: Number(match[1]),
+      month: Number(match[2]),
+      year: null,
+    })
+  }
+
+  const validDayMonth = (day: number, month: number): boolean =>
+    Number.isInteger(day) &&
+    Number.isInteger(month) &&
+    day >= 1 &&
+    day <= 31 &&
+    month >= 1 &&
+    month <= 12
+
+  const explicitYears = candidates
+    .filter((item) => item.year !== null && validDayMonth(item.day, item.month))
+    .map((item) => item.year as number)
+    .filter((year) => isPlausibleYear(year))
+
+  let dominantYear: number | null = null
+  if (explicitYears.length) {
+    const counts = new Map<number, number>()
+    explicitYears.forEach((year) => {
+      counts.set(year, (counts.get(year) ?? 0) + 1)
+    })
+    dominantYear = [...counts.entries()].sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1]
+      return Math.abs(a[0] - nowYear) - Math.abs(b[0] - nowYear)
+    })[0][0]
+  }
+
+  const resolved = candidates
+    .map((item) => ({
+      day: item.day,
+      month: item.month,
+      year: item.year ?? dominantYear,
+    }))
+    .filter(
+      (item): item is { day: number; month: number; year: number } =>
+        item.year !== null &&
+        validDayMonth(item.day, item.month) &&
+        isPlausibleYear(item.year),
+    )
+
+  if (!resolved.length) return null
+
+  const keyOf = (item: { day: number; month: number; year: number }) =>
+    `${item.day}-${item.month}-${item.year}`
+  const counts = new Map<string, number>()
+  resolved.forEach((item) => {
+    const key = keyOf(item)
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  })
+
+  const selected = [...resolved].sort((a, b) => {
+    const countA = counts.get(keyOf(a)) ?? 0
+    const countB = counts.get(keyOf(b)) ?? 0
+    if (countB !== countA) return countB - countA
+    return Math.abs(a.year - nowYear) - Math.abs(b.year - nowYear)
+  })[0]
+
+  return `${String(selected.day).padStart(2, '0')}/${String(selected.month).padStart(2, '0')}/${selected.year}`
+}
+
 function parseOcrTextToJson(ocrText: string): JsonObject {
   const lines = ocrText
     .split(/\r?\n/)
@@ -543,10 +880,8 @@ function parseOcrTextToJson(ocrText: string): JsonObject {
     .filter(Boolean)
 
   const firstContentLine = lines.find((line) => !line.startsWith('[PAGE')) || null
-  const tidMatch = ocrText.match(/(?:terminal\s*id|\btid\b)\s*[:#-]?\s*([A-Z0-9-]{4,})/i)
-  const dateMatch = ocrText.match(
-    /\b(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{4}[\/-]\d{1,2}[\/-]\d{1,2})\b/,
-  )
+  const headerTid = extractHeaderTidFromOcrText(ocrText)
+  const visitDate = extractTransactionDateFromText(ocrText)
 
   const pages = ocrText
     .split(/(?=\[PAGE\s+\d+\])/i)
@@ -558,22 +893,29 @@ function parseOcrTextToJson(ocrText: string): JsonObject {
   const strukVoidBrizzi: JsonObject[] = []
 
   pages.forEach((pageText) => {
-    const lower = pageText.toLowerCase()
+    const pageTid = extractFirstTidFromText(pageText) ?? headerTid
+    const pageAmountTransaction = extractAmountTransactionFromText(pageText)
+    const pageDate = extractTransactionDateFromText(pageText)
+    const isCardPurchasePage = isLikelyCardPurchaseReceiptText(pageText)
     const entry = {
       merchant: null,
-      tid: tidMatch?.[1] ?? null,
-      date: dateMatch?.[1] ?? null,
+      tid: pageTid ?? null,
+      date: pageDate ?? null,
       time: null,
       rawOcrText: pageText,
     }
 
-    if (lower.includes('refund') || lower.includes('qris') || lower.includes('qr')) {
+    if (isLikelyQrisReceiptText(pageText)) {
       strukRefundQr.push(entry)
       return
     }
 
-    if (lower.includes('brizzi') || lower.includes('void')) {
+    if (isLikelyBrizziReceiptText(pageText)) {
       strukVoidBrizzi.push(entry)
+      if (!isCardPurchasePage) return
+    }
+
+    if (isLikelyLkmFormPage(pageText) && !isCardPurchasePage) {
       return
     }
 
@@ -584,14 +926,15 @@ function parseOcrTextToJson(ocrText: string): JsonObject {
       card_type: null,
       card_number: null,
       sale: {
-        date: dateMatch?.[1] ?? null,
+        date: pageDate ?? null,
         time: null,
         batch: null,
         trace_number: null,
         ref_number: null,
         appr: null,
       },
-      amount_transaction: null,
+      amount_transaction: pageAmountTransaction,
+      tid: pageTid ?? null,
       rawOcrText: pageText,
     })
   })
@@ -599,11 +942,11 @@ function parseOcrTextToJson(ocrText: string): JsonObject {
   return {
     title: firstContentLine,
     retrievedData: {
-      tanggalKunjungan: dateMatch?.[1] ?? null,
+      tanggalKunjungan: visitDate ?? null,
       dataMerchant: {
         merchantName: firstContentLine,
         MID: null,
-        TID: tidMatch?.[1] ?? null,
+        TID: headerTid ?? null,
         Alamat: null,
       },
       keteranganKunjungan: null,

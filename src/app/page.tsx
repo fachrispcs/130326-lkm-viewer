@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 
 type ApiResponse = {
@@ -27,6 +27,27 @@ type ApiResponse = {
 type PdfConversionResult = {
   imageFiles: File[];
   pageTexts: string[];
+};
+
+type BatchResultItem = {
+  id: string;
+  fileName: string;
+  response?: ApiResponse;
+  error?: string;
+  evidencePreviewUrls: string[];
+  pageTexts: string[];
+};
+
+type ExportRow = {
+  no: number;
+  namaMerchant: string;
+  tid: string;
+  tidHeaderMatch: string;
+  hasCardSaleRp6: string;
+  periodCurrentMonth: string;
+  qrisOnly: string;
+  brizziOnly: string;
+  valid: string;
 };
 
 function deriveOcrText(result: Record<string, unknown>): string {
@@ -64,6 +85,30 @@ function deriveOcrText(result: Record<string, unknown>): string {
 
 const MAX_RENDER_PAGES = 12;
 const PDF_RENDER_SCALE = 1.4;
+
+const XLSX_HEADERS = [
+  "no",
+  "Nama Merchant",
+  "TID",
+  "TID header sesuai dengan semua Terminal ID struk",
+  "Ada transaksi kartu sale Rp6",
+  "Periode transaksi berada pada bulan berjalan",
+  "Transaksi Qris Only",
+  "Brizzi Only",
+  "Valid",
+] as const;
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let crc = i;
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc & 1) !== 0 ? (0xedb88320 ^ (crc >>> 1)) >>> 0 : crc >>> 1;
+    }
+    table[i] = crc >>> 0;
+  }
+  return table;
+})();
 
 function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   return new Promise((resolve, reject) => {
@@ -220,57 +265,576 @@ function selectEvidencePageIndexes(
   return [0];
 }
 
+function revokePreviewUrls(batchResults: BatchResultItem[]): void {
+  batchResults.forEach((item) => {
+    item.evidencePreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+  });
+}
+
+function toYesNo(value: boolean): string {
+  return value ? "Ya" : "Tidak";
+}
+
+function getRuleByCode(response: ApiResponse | undefined, ruleCode: string) {
+  return response?.validation?.ruleResults.find((rule) => rule.ruleCode === ruleCode);
+}
+
+function readFirstText(value: unknown): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed || null;
+  }
+
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const text = readFirstText(entry);
+      if (text) return text;
+    }
+  }
+
+  return null;
+}
+
+function cleanupMerchantName(value: string): string | null {
+  const cleaned = value.replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+
+  const lowered = cleaned.toLowerCase();
+  if (
+    lowered === "nama merchant" ||
+    lowered === "data merchant" ||
+    lowered === "laporan kunjungan merchant" ||
+    lowered === "mid" ||
+    lowered === "tid" ||
+    lowered === "alamat"
+  ) {
+    return null;
+  }
+
+  return cleaned;
+}
+
+function extractMerchantFromDataMerchantTable(rawText: string): string | null {
+  const fullTextMatch = rawText.match(
+    /data\s+merchant[\s\S]{0,2400}?na\w{1,3}\s+merchant\s*[:\-]?\s*([\s\S]{1,240}?)(?=\b(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|data\s+petugas|pengecekan\/aktivitas\/informasi)\b|$)/i,
+  );
+  if (fullTextMatch?.[1]) {
+    const candidate = cleanupMerchantName(fullTextMatch[1]);
+    if (candidate) return candidate;
+  }
+
+  const normalized = rawText.replace(/\s+/g, " ").trim();
+  if (normalized) {
+    const compactMatch = normalized.match(
+      /data\s+merchant.{0,1200}?na\w{1,3}\s+merchant\s*[:\-]?\s*(.{1,120}?)(?=\s+(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|data\s+petugas|pengecekan\/aktivitas\/informasi)\b|$)/i,
+    );
+    if (compactMatch?.[1]) {
+      const candidate = cleanupMerchantName(compactMatch[1]);
+      if (candidate) return candidate;
+    }
+  }
+
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+
+  if (!lines.length) return null;
+
+  const dataMerchantIndex = lines.findIndex((line) => /^data\s+merchant\b/i.test(line));
+  if (dataMerchantIndex < 0) return null;
+
+  const boundaryIndex = lines.findIndex((line, index) => {
+    if (index <= dataMerchantIndex) return false;
+    return (
+      /^data\s+petugas/i.test(line) ||
+      /^pengecekan\/aktivitas\/informasi/i.test(line) ||
+      /^keterangan\s+kunjungan/i.test(line)
+    );
+  });
+
+  const searchEnd = boundaryIndex >= 0 ? boundaryIndex : lines.length;
+  const block = lines.slice(dataMerchantIndex, searchEnd);
+
+  for (let i = 0; i < block.length; i += 1) {
+    const line = block[i];
+    const inlineMatch = line.match(/^nama\s+merchant\b\s*[:\-]?\s*(.+)$/i);
+    if (inlineMatch?.[1]) {
+      const candidate = cleanupMerchantName(inlineMatch[1]);
+      if (candidate) return candidate;
+    }
+
+    if (/^nama\s+merchant\b\s*[:\-]?$/i.test(line)) {
+      for (let j = i + 1; j < block.length; j += 1) {
+        const nextLine = block[j];
+        if (
+          /^(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc)\b/i.test(
+            nextLine,
+          )
+        ) {
+          break;
+        }
+        const candidate = cleanupMerchantName(nextLine);
+        if (candidate) return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
+function getCleanMerchantCandidate(value: unknown): string | null {
+  const first = readFirstText(value);
+  if (!first) return null;
+  return cleanupMerchantName(first);
+}
+
+function getMerchantName(
+  response: ApiResponse | undefined,
+  pageTexts: string[] = [],
+): string {
+  const result = response?.result;
+  const pageTextBlob = pageTexts.join("\n");
+
+  if (!result || typeof result !== "object") {
+    const fallbackFromPageText = extractMerchantFromDataMerchantTable(pageTextBlob);
+    return fallbackFromPageText || "-";
+  }
+
+  const sourceTexts = [response?.ocrText, (result as Record<string, unknown>).rawTextSample, deriveOcrText(result)];
+  if (pageTextBlob.trim()) {
+    sourceTexts.push(pageTextBlob);
+  }
+  for (const source of sourceTexts) {
+    if (typeof source !== "string" || !source.trim()) continue;
+    const fromDataMerchantTable = extractMerchantFromDataMerchantTable(source);
+    if (fromDataMerchantTable) return fromDataMerchantTable;
+  }
+
+  const retrievedData = (result as Record<string, unknown>).retrievedData;
+  if (retrievedData && typeof retrievedData === "object") {
+    const dataMerchant = (retrievedData as Record<string, unknown>).dataMerchant;
+    if (dataMerchant && typeof dataMerchant === "object") {
+      const fromDataMerchant = getCleanMerchantCandidate(
+        (dataMerchant as Record<string, unknown>).merchantName,
+      );
+      if (fromDataMerchant) return fromDataMerchant;
+    }
+  }
+
+  const lkmFields = (result as Record<string, unknown>).lkmFields;
+  if (lkmFields && typeof lkmFields === "object") {
+    const fieldKeys = [
+      "nama_merchant",
+      "namamerchant",
+      "merchant_name",
+      "merchant",
+    ];
+
+    for (const key of fieldKeys) {
+      const candidate = getCleanMerchantCandidate((lkmFields as Record<string, unknown>)[key]);
+      if (candidate) return candidate;
+    }
+  }
+
+  const labelPairs = (result as Record<string, unknown>).lkmLabelPairs;
+  if (Array.isArray(labelPairs)) {
+    for (const pair of labelPairs) {
+      if (!pair || typeof pair !== "object") continue;
+      const label = readFirstText((pair as Record<string, unknown>).label)?.toLowerCase();
+      if (label === "nama merchant") {
+        const value = getCleanMerchantCandidate((pair as Record<string, unknown>).value);
+        if (value) return value;
+      }
+    }
+  }
+
+  return "-";
+}
+
+function getExportTid(response: ApiResponse | undefined): string {
+  const rule1 = getRuleByCode(response, "R1_TID_MATCH");
+  const evidence = rule1?.evidence;
+  if (evidence && typeof evidence === "object") {
+    const fromRule = readFirstText((evidence as Record<string, unknown>).headerTid);
+    if (fromRule) return fromRule;
+  }
+
+  const result = response?.result;
+  if (!result || typeof result !== "object") return "-";
+
+  const retrievedData = (result as Record<string, unknown>).retrievedData;
+  if (retrievedData && typeof retrievedData === "object") {
+    const dataMerchant = (retrievedData as Record<string, unknown>).dataMerchant;
+    if (dataMerchant && typeof dataMerchant === "object") {
+      const fromDataMerchant = readFirstText((dataMerchant as Record<string, unknown>).TID);
+      if (fromDataMerchant) return fromDataMerchant;
+    }
+  }
+
+  const lkmFields = (result as Record<string, unknown>).lkmFields;
+  if (lkmFields && typeof lkmFields === "object") {
+    const tidKeys = ["tid", "terminal_id", "terminalid"];
+    for (const key of tidKeys) {
+      const candidate = readFirstText((lkmFields as Record<string, unknown>)[key]);
+      if (candidate) return candidate;
+    }
+  }
+
+  return "-";
+}
+
+function buildExportRows(batchResults: BatchResultItem[]): ExportRow[] {
+  return batchResults.map((item, index) => {
+    const response = item.response;
+    const rule1 = getRuleByCode(response, "R1_TID_MATCH");
+    const rule2 = getRuleByCode(response, "R2_CARD_RP6_OR_EXCEPTION");
+    const rule3 = getRuleByCode(response, "R3_PERIOD_CURRENT_MONTH");
+    const rule4 = getRuleByCode(response, "R4_QRIS_REQUIRES_KEYWORD");
+    const rule5 = getRuleByCode(response, "R5_BRIZZI_ONLY_REQUIRES_KEYWORD");
+
+    const score = response?.validation?.score ?? 0;
+    const isValidByScore = score === 100;
+
+    return {
+      no: index + 1,
+      namaMerchant: getMerchantName(response, item.pageTexts),
+      tid: getExportTid(response),
+      tidHeaderMatch: toYesNo(Boolean(rule1?.passed)),
+      hasCardSaleRp6: toYesNo(Boolean(rule2?.passed)),
+      periodCurrentMonth: toYesNo(Boolean(rule3?.passed)),
+      qrisOnly: toYesNo(Boolean(rule4?.passed)),
+      brizziOnly: toYesNo(Boolean(rule5?.passed)),
+      valid: isValidByScore ? "valid" : "tidak valid",
+    };
+  });
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function toColumnName(columnIndex: number): string {
+  let index = columnIndex;
+  let label = "";
+
+  while (index > 0) {
+    const remainder = (index - 1) % 26;
+    label = String.fromCharCode(65 + remainder) + label;
+    index = Math.floor((index - 1) / 26);
+  }
+
+  return label;
+}
+
+function buildSheetXml(rows: ExportRow[]): string {
+  const dataRows: Array<Array<string | number>> = [
+    [...XLSX_HEADERS],
+    ...rows.map((row) => [
+      row.no,
+      row.namaMerchant,
+      row.tid,
+      row.tidHeaderMatch,
+      row.hasCardSaleRp6,
+      row.periodCurrentMonth,
+      row.qrisOnly,
+      row.brizziOnly,
+      row.valid,
+    ]),
+  ];
+
+  const rowXml = dataRows
+    .map((rowValues, rowIndex) => {
+      const cells = rowValues
+        .map((value, columnIndex) => {
+          const cellRef = `${toColumnName(columnIndex + 1)}${rowIndex + 1}`;
+
+          if (typeof value === "number") {
+            return `<c r="${cellRef}"><v>${value}</v></c>`;
+          }
+
+          return `<c r="${cellRef}" t="inlineStr"><is><t>${escapeXml(value)}</t></is></c>`;
+        })
+        .join("");
+
+      return `<row r="${rowIndex + 1}">${cells}</row>`;
+    })
+    .join("");
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData>${rowXml}</sheetData>
+</worksheet>`;
+}
+
+function crc32(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i += 1) {
+    const tableIndex = (crc ^ data[i]) & 0xff;
+    crc = (crc >>> 8) ^ CRC32_TABLE[tableIndex];
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
+  const totalLength = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const merged = new Uint8Array(totalLength);
+  let offset = 0;
+
+  chunks.forEach((chunk) => {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  });
+
+  return merged;
+}
+
+function buildZip(entries: Array<{ name: string; data: Uint8Array }>): Uint8Array {
+  const encoder = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let currentOffset = 0;
+
+  entries.forEach((entry) => {
+    const fileNameBytes = encoder.encode(entry.name);
+    const fileData = entry.data;
+    const fileCrc = crc32(fileData);
+
+    const localHeader = new Uint8Array(30 + fileNameBytes.length);
+    const localView = new DataView(localHeader.buffer);
+    localView.setUint32(0, 0x04034b50, true);
+    localView.setUint16(4, 20, true);
+    localView.setUint16(6, 0, true);
+    localView.setUint16(8, 0, true);
+    localView.setUint16(10, 0, true);
+    localView.setUint16(12, 0, true);
+    localView.setUint32(14, fileCrc, true);
+    localView.setUint32(18, fileData.length, true);
+    localView.setUint32(22, fileData.length, true);
+    localView.setUint16(26, fileNameBytes.length, true);
+    localView.setUint16(28, 0, true);
+    localHeader.set(fileNameBytes, 30);
+
+    localParts.push(localHeader, fileData);
+
+    const centralHeader = new Uint8Array(46 + fileNameBytes.length);
+    const centralView = new DataView(centralHeader.buffer);
+    centralView.setUint32(0, 0x02014b50, true);
+    centralView.setUint16(4, 20, true);
+    centralView.setUint16(6, 20, true);
+    centralView.setUint16(8, 0, true);
+    centralView.setUint16(10, 0, true);
+    centralView.setUint16(12, 0, true);
+    centralView.setUint16(14, 0, true);
+    centralView.setUint32(16, fileCrc, true);
+    centralView.setUint32(20, fileData.length, true);
+    centralView.setUint32(24, fileData.length, true);
+    centralView.setUint16(28, fileNameBytes.length, true);
+    centralView.setUint16(30, 0, true);
+    centralView.setUint16(32, 0, true);
+    centralView.setUint16(34, 0, true);
+    centralView.setUint16(36, 0, true);
+    centralView.setUint32(38, 0, true);
+    centralView.setUint32(42, currentOffset, true);
+    centralHeader.set(fileNameBytes, 46);
+
+    centralParts.push(centralHeader);
+    currentOffset += localHeader.length + fileData.length;
+  });
+
+  const centralDirectory = concatUint8Arrays(centralParts);
+  const localDirectory = concatUint8Arrays(localParts);
+
+  const endOfCentralDirectory = new Uint8Array(22);
+  const endView = new DataView(endOfCentralDirectory.buffer);
+  endView.setUint32(0, 0x06054b50, true);
+  endView.setUint16(4, 0, true);
+  endView.setUint16(6, 0, true);
+  endView.setUint16(8, entries.length, true);
+  endView.setUint16(10, entries.length, true);
+  endView.setUint32(12, centralDirectory.length, true);
+  endView.setUint32(16, localDirectory.length, true);
+  endView.setUint16(20, 0, true);
+
+  return concatUint8Arrays([localDirectory, centralDirectory, endOfCentralDirectory]);
+}
+
+function createXlsxBlob(rows: ExportRow[]): Blob {
+  const encoder = new TextEncoder();
+  const sheetXml = buildSheetXml(rows);
+
+  const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="LKM Validasi" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>`;
+
+  const workbookRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`;
+
+  const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`;
+
+  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`;
+
+  const zip = buildZip([
+    { name: "[Content_Types].xml", data: encoder.encode(contentTypesXml) },
+    { name: "_rels/.rels", data: encoder.encode(rootRelsXml) },
+    { name: "xl/workbook.xml", data: encoder.encode(workbookXml) },
+    { name: "xl/_rels/workbook.xml.rels", data: encoder.encode(workbookRelsXml) },
+    { name: "xl/worksheets/sheet1.xml", data: encoder.encode(sheetXml) },
+  ]);
+  const zipBuffer = zip.buffer.slice(
+    zip.byteOffset,
+    zip.byteOffset + zip.byteLength,
+  ) as ArrayBuffer;
+
+  return new Blob([zipBuffer], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+}
+
+function createExportFileName(): string {
+  const now = new Date();
+  const parts = [
+    now.getFullYear().toString().padStart(4, "0"),
+    (now.getMonth() + 1).toString().padStart(2, "0"),
+    now.getDate().toString().padStart(2, "0"),
+    now.getHours().toString().padStart(2, "0"),
+    now.getMinutes().toString().padStart(2, "0"),
+    now.getSeconds().toString().padStart(2, "0"),
+  ];
+
+  return `lkm-validation-${parts.join("")}.xlsx`;
+}
+
+function downloadXlsx(rows: ExportRow[]): void {
+  const blob = createXlsxBlob(rows);
+  const blobUrl = URL.createObjectURL(blob);
+
+  const link = document.createElement("a");
+  link.href = blobUrl;
+  link.download = createExportFileName();
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+
+  URL.revokeObjectURL(blobUrl);
+}
+
 export default function Home() {
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [data, setData] = useState<ApiResponse | null>(null);
-  const [evidencePreviewUrls, setEvidencePreviewUrls] = useState<string[]>([]);
-  const [pdfPageTexts, setPdfPageTexts] = useState<string[]>([]);
+  const [batchResults, setBatchResults] = useState<BatchResultItem[]>([]);
+  const [selectedResultId, setSelectedResultId] = useState<string | null>(null);
+  const [progress, setProgress] = useState({ processed: 0, total: 0 });
 
   useEffect(() => {
     return () => {
-      evidencePreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+      revokePreviewUrls(batchResults);
     };
-  }, [evidencePreviewUrls]);
+  }, [batchResults]);
+
+  const selectedResult = useMemo(() => {
+    const byId = batchResults.find((item) => item.id === selectedResultId);
+    if (byId?.response) return byId;
+    return batchResults.find((item) => Boolean(item.response));
+  }, [batchResults, selectedResultId]);
+
+  const selectedData = selectedResult?.response ?? null;
+  const selectedPageTexts = selectedResult?.pageTexts ?? [];
+  const selectedEvidencePreviewUrls = selectedResult?.evidencePreviewUrls ?? [];
 
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
-    if (!file) {
-      setError("Pilih file PDF dulu.");
+    if (!files.length) {
+      setError("Pilih minimal 1 file PDF dulu.");
       return;
     }
 
     try {
       setLoading(true);
       setError("");
-      setData(null);
+      setSelectedResultId(null);
+      setProgress({ processed: 0, total: files.length });
 
-      const { imageFiles, pageTexts } = await convertPdfToImagesInBrowser(file);
-      setPdfPageTexts(pageTexts);
-      setEvidencePreviewUrls((previous) => {
-        previous.forEach((url) => URL.revokeObjectURL(url));
-        return imageFiles.map((imageFile) => URL.createObjectURL(imageFile));
+      setBatchResults((previous) => {
+        revokePreviewUrls(previous);
+        return [];
       });
 
-      const formData = new FormData();
-      imageFiles.forEach((imageFile) => {
-        formData.append("receiptImages", imageFile);
-      });
+      const nextResults: BatchResultItem[] = [];
 
-      const response = await fetch("/api/parse-pdf", {
-        method: "POST",
-        body: formData,
-      });
+      for (let index = 0; index < files.length; index += 1) {
+        const file = files[index];
+        const id = `${file.name}-${file.size}-${file.lastModified}-${index}`;
 
-      const body = (await response.json()) as ApiResponse & { error?: string };
+        try {
+          const { imageFiles, pageTexts } = await convertPdfToImagesInBrowser(file);
+          const evidencePreviewUrls = imageFiles.map((imageFile) => URL.createObjectURL(imageFile));
 
-      if (!response.ok) {
-        throw new Error(body.error || "Gagal memproses PDF.");
+          const formData = new FormData();
+          imageFiles.forEach((imageFile) => {
+            formData.append("receiptImages", imageFile);
+          });
+
+          const response = await fetch("/api/parse-pdf", {
+            method: "POST",
+            body: formData,
+          });
+
+          const body = (await response.json()) as ApiResponse & { error?: string };
+          if (!response.ok) {
+            throw new Error(body.error || "Gagal memproses PDF.");
+          }
+
+          nextResults.push({
+            id,
+            fileName: file.name,
+            response: body,
+            evidencePreviewUrls,
+            pageTexts,
+          });
+
+          if (!selectedResultId) {
+            setSelectedResultId(id);
+          }
+        } catch (err) {
+          nextResults.push({
+            id,
+            fileName: file.name,
+            error: err instanceof Error ? err.message : "Terjadi kesalahan.",
+            evidencePreviewUrls: [],
+            pageTexts: [],
+          });
+        }
+
+        setBatchResults([...nextResults]);
+        setProgress({ processed: index + 1, total: files.length });
       }
 
-      setData(body);
+      const firstValidResult = nextResults.find((item) => Boolean(item.response));
+      if (firstValidResult) {
+        setSelectedResultId(firstValidResult.id);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Terjadi kesalahan.");
     } finally {
@@ -278,14 +842,31 @@ export default function Home() {
     }
   };
 
+  const onDownloadXlsx = () => {
+    if (!batchResults.length) {
+      setError("Belum ada hasil batch untuk diunduh.");
+      return;
+    }
+
+    const rows = buildExportRows(batchResults);
+    downloadXlsx(rows);
+  };
+
+  const exportRows = useMemo(() => buildExportRows(batchResults), [batchResults]);
+  const progressPercent = useMemo(() => {
+    if (progress.total <= 0) return 0;
+    const ratio = progress.processed / progress.total;
+    return Math.max(0, Math.min(100, Math.round(ratio * 100)));
+  }, [progress.processed, progress.total]);
+
   return (
     <div className="min-h-screen bg-slate-100 py-10">
-      <main className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-4">
+      <main className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4">
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
           <h1 className="text-2xl font-bold text-slate-900">PDF OCR LKM Validator</h1>
           <p className="mt-2 text-sm text-slate-600">
-            PDF akan diubah jadi image di browser, lalu image diproses OCR Google Vision untuk
-            menghasilkan JSON dan validasi LKM.
+            Batch PDF akan diubah jadi image di browser, lalu image diproses OCR Google Vision
+            untuk menghasilkan JSON dan validasi LKM.
           </p>
           <div className="mt-5 rounded-xl border border-cyan-200 bg-cyan-50 p-4">
             <p className="text-sm text-cyan-900">
@@ -298,59 +879,147 @@ export default function Home() {
           onSubmit={onSubmit}
           className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
         >
-          <h2 className="text-lg font-semibold text-slate-900">Input PDF</h2>
+          <h2 className="text-lg font-semibold text-slate-900">Input PDF (Batch)</h2>
 
           <div className="mt-4">
             <input
               type="file"
               accept="application/pdf"
-              onChange={(event) => setFile(event.target.files?.[0] || null)}
+              multiple
+              onChange={(event) => setFiles(Array.from(event.target.files || []))}
               className="w-full rounded-lg border border-slate-300 p-2 text-sm"
             />
             <p className="mt-2 text-xs text-slate-500">
-              Maksimal {MAX_RENDER_PAGES} halaman pertama akan dirender menjadi image.
+              Maksimal {MAX_RENDER_PAGES} halaman pertama per PDF akan dirender menjadi image.
+            </p>
+            <p className="mt-1 text-xs text-slate-500">
+              Jumlah file terpilih: <span className="font-semibold">{files.length}</span>
             </p>
           </div>
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="mt-5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {loading ? "Konversi PDF ke image + OCR..." : "Konversi ke JSON"}
-          </button>
+          <div className="mt-5 flex flex-wrap gap-3">
+            <button
+              type="submit"
+              disabled={loading}
+              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {loading
+                ? `Proses batch... (${progress.processed}/${progress.total})`
+                : "Konversi ke JSON"}
+            </button>
+            <button
+              type="button"
+              onClick={onDownloadXlsx}
+              disabled={!exportRows.length || loading}
+              className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Download .xlsx
+            </button>
+          </div>
+
+          {loading ? (
+            <div className="mt-4 space-y-2">
+              <div className="flex items-center justify-between text-xs text-slate-600">
+                <span>Progress konversi</span>
+                <span>
+                  {progress.processed}/{progress.total} ({progressPercent}%)
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                <div
+                  className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+            </div>
+          ) : null}
 
           {error ? <p className="mt-4 text-sm text-red-600">{error}</p> : null}
         </form>
 
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-          <h2 className="text-lg font-semibold text-slate-900">Hasil Validasi LKM</h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-lg font-semibold text-slate-900">Ringkasan Batch</h2>
+            <span className="text-sm text-slate-600">Total hasil: {batchResults.length}</span>
+          </div>
 
-          {!data?.validation ? (
+          {!batchResults.length ? (
             <p className="mt-3 text-sm text-slate-500">
-              Belum ada hasil validasi. Jalankan proses OCR untuk menilai valid/tidak valid.
+              Belum ada hasil batch. Jalankan proses OCR untuk melihat ringkasan.
+            </p>
+          ) : (
+            <div className="mt-4 overflow-x-auto rounded-xl border border-slate-200">
+              <table className="min-w-full text-sm">
+                <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2">No</th>
+                    <th className="px-3 py-2">File</th>
+                    <th className="px-3 py-2">Nama Merchant</th>
+                    <th className="px-3 py-2">Valid</th>
+                    <th className="px-3 py-2">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {batchResults.map((item, index) => {
+                    const row = exportRows[index];
+                    const isSelected = item.id === selectedResult?.id;
+
+                    return (
+                      <tr key={item.id} className={isSelected ? "bg-blue-50" : "bg-white"}>
+                        <td className="border-t border-slate-200 px-3 py-2">{index + 1}</td>
+                        <td className="border-t border-slate-200 px-3 py-2">{item.fileName}</td>
+                        <td className="border-t border-slate-200 px-3 py-2">{row?.namaMerchant || "-"}</td>
+                        <td className="border-t border-slate-200 px-3 py-2">{row?.valid || "tidak valid"}</td>
+                        <td className="border-t border-slate-200 px-3 py-2">
+                          {item.response ? (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedResultId(item.id)}
+                              className="rounded-md bg-slate-800 px-3 py-1 text-xs font-semibold text-white hover:bg-slate-900"
+                            >
+                              Lihat detail
+                            </button>
+                          ) : (
+                            <span className="text-xs text-red-600">{item.error || "Gagal"}</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+          <h2 className="text-lg font-semibold text-slate-900">Hasil Validasi LKM (Detail)</h2>
+
+          {!selectedData?.validation ? (
+            <p className="mt-3 text-sm text-slate-500">
+              Belum ada detail validasi. Pilih file yang sukses diproses pada ringkasan batch.
             </p>
           ) : (
             <>
               <div className="mt-3 flex flex-wrap items-center gap-3">
                 <span
                   className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                    data.validation.status === "VALID"
+                    selectedData.validation.status === "VALID"
                       ? "bg-emerald-100 text-emerald-800"
                       : "bg-red-100 text-red-700"
                   }`}
                 >
-                  {data.validation.status}
+                  {selectedData.validation.status}
                 </span>
                 <span className="text-sm text-slate-700">
-                  Skor: <span className="font-semibold">{data.validation.score}</span>/100
+                  Skor: <span className="font-semibold">{selectedData.validation.score}</span>/100
                 </span>
               </div>
 
-              <p className="mt-3 text-sm text-slate-600">{data.validation.summary}</p>
+              <p className="mt-3 text-sm text-slate-600">{selectedData.validation.summary}</p>
 
               <div className="mt-4 space-y-3">
-                {data.validation.ruleResults.map((rule) => (
+                {selectedData.validation.ruleResults.map((rule) => (
                   <div key={rule.ruleCode} className="rounded-xl border border-slate-200 p-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-medium text-slate-500">{rule.ruleCode}</span>
@@ -366,7 +1035,7 @@ export default function Home() {
                     </div>
                     <p className="mt-2 text-sm font-medium text-slate-900">{rule.title}</p>
                     <p className="mt-1 text-sm text-slate-600">{rule.reason}</p>
-                    {!rule.passed && evidencePreviewUrls.length ? (
+                    {!rule.passed && selectedEvidencePreviewUrls.length ? (
                       <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-2">
                         <p className="mb-2 text-xs font-medium text-slate-600">
                           Evidence image spesifik (berdasarkan rule + konten halaman)
@@ -375,12 +1044,12 @@ export default function Home() {
                           {selectEvidencePageIndexes(
                             rule.ruleCode,
                             rule.evidence || {},
-                            pdfPageTexts,
+                            selectedPageTexts,
                             2,
                           )
                             .map((pageIndex) => ({
                               pageIndex,
-                              url: evidencePreviewUrls[pageIndex],
+                              url: selectedEvidencePreviewUrls[pageIndex],
                             }))
                             .filter((entry) => Boolean(entry.url))
                             .map((entry) => (
@@ -411,13 +1080,15 @@ export default function Home() {
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
           <h2 className="text-lg font-semibold text-slate-900">Hasil OCR (Teks)</h2>
 
-          {!data ? (
+          {!selectedData ? (
             <p className="mt-3 text-sm text-slate-500">
               Belum ada hasil. Jalankan proses OCR untuk melihat teks OCR.
             </p>
           ) : (
             <pre className="mt-3 max-h-[500px] overflow-auto whitespace-pre-wrap rounded-xl bg-slate-950 p-4 text-xs text-slate-100">
-              {data.ocrText || deriveOcrText(data.result) || "Teks OCR tidak tersedia pada output."}
+              {selectedData.ocrText ||
+                deriveOcrText(selectedData.result) ||
+                "Teks OCR tidak tersedia pada output."}
             </pre>
           )}
         </section>
