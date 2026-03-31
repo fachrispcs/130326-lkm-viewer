@@ -866,7 +866,7 @@ export default function Home() {
           <h1 className="text-2xl font-bold text-slate-900">PDF OCR LKM Validator</h1>
           <p className="mt-2 text-sm text-slate-600">
             Batch PDF akan diubah jadi image di browser, lalu image diproses OCR Google Vision
-            untuk menghasilkan JSON dan validasi LKM.
+            untuk menghasilkan data terstruktur dan validasi LKM.
           </p>
           <div className="mt-5 rounded-xl border border-cyan-200 bg-cyan-50 p-4">
             <p className="text-sm text-cyan-900">
@@ -905,7 +905,7 @@ export default function Home() {
             >
               {loading
                 ? `Proses batch... (${progress.processed}/${progress.total})`
-                : "Konversi ke JSON"}
+                : "Proses OCR & Validasi"}
             </button>
             <button
               type="button"
