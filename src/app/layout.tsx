@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "PDF to JSON with Google Vision",
-  description: "Upload PDF atau link Google Drive dan ubah jadi JSON object",
+  title: "PDF OCR LKM Validator",
+  description: "Upload PDF lalu ekstrak data terstruktur dan validasi LKM",
 };
 
 export default function RootLayout({
