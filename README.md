@@ -35,6 +35,25 @@ GOOGLE_VISION_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KE
 GOOGLE_VISION_TOKEN_URI=https://oauth2.googleapis.com/token
 ```
 
+## Konfigurasi Login Keycloak
+
+Tambahkan variabel berikut di `.env.local`:
+
+```env
+AUTH_SECRET=isi-string-random-panjang
+KEYCLOAK_ISSUER=https://keycloak.example.com/realms/<nama-realm>
+KEYCLOAK_CLIENT_ID=<client-id>
+KEYCLOAK_CLIENT_SECRET=<client-secret>
+NEXT_PUBLIC_APP_URL=http://localhost:3000
+ALLOWED_LOGIN_EMAIL_DOMAIN=pcsindonesia.co.id
+# Optional:
+# KEYCLOAK_SCOPE="openid profile email"
+```
+
+Atur juga `Valid redirect URIs` di client Keycloak:
+
+- `http://localhost:3000/api/auth/callback`
+
 ## Endpoint
 
 - `POST /api/parse-pdf`
@@ -50,3 +69,11 @@ GOOGLE_VISION_TOKEN_URI=https://oauth2.googleapis.com/token
 4. OCR text dipakai untuk membentuk output JSON dan validasi LKM.
 
 Respons API menyertakan `parseMode: frontend_pdf_to_image_google_vision`.
+
+## Alur Auth
+
+- Login page: `GET /login`
+- Start login: `GET /api/auth/login`
+- Callback Keycloak: `GET /api/auth/callback`
+- Check sesi: `GET /api/auth/session`
+- Logout: `GET /api/auth/logout`

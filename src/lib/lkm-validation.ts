@@ -220,6 +220,11 @@ function parseDateMonthYear(raw: string): { day?: number; month: number; year: n
   return null
 }
 
+function formatParsedDate(value: { day?: number; month: number; year: number }): string {
+  const day = Number.isInteger(value.day) ? Number(value.day) : 1
+  return `${String(day).padStart(2, '0')}/${String(value.month).padStart(2, '0')}/${value.year}`
+}
+
 function extractTerminalId(input: unknown): string | null {
   const normalizeTid = (value: string | null): string | null => {
     if (!value) return null
@@ -351,6 +356,39 @@ function getKeteranganKunjungan(result: JsonObject): string {
   }
 
   return ''
+}
+
+function getTanggalKunjungan(result: JsonObject): string | null {
+  const retrieved =
+    result.retrievedData && typeof result.retrievedData === 'object'
+      ? (result.retrievedData as JsonObject)
+      : {}
+
+  const fromRetrieved = asString(retrieved.tanggalKunjungan)
+  if (fromRetrieved) return fromRetrieved
+
+  const lkmFields =
+    result.lkmFields && typeof result.lkmFields === 'object'
+      ? (result.lkmFields as Record<string, unknown>)
+      : {}
+
+  const keys = ['tanggal_kunjungan', 'tgl_kunjungan', 'tanggal']
+  for (const key of keys) {
+    const value = lkmFields[key]
+
+    if (Array.isArray(value)) {
+      const first = value.find(
+        (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0,
+      )
+      if (first) return first
+    }
+
+    if (typeof value === 'string' && value.trim()) {
+      return value
+    }
+  }
+
+  return null
 }
 
 function getTableKeterangan(result: JsonObject): string {
@@ -675,6 +713,7 @@ function collectTransactionDates(
 
 export function validateLkmResult(result: JsonObject): ValidationResult {
   const merchant = getMerchantData(result)
+  const tanggalKunjungan = getTanggalKunjungan(result)
   const keteranganKunjungan = getKeteranganKunjungan(result)
   const tableKeterangan = getTableKeterangan(result)
   const keywordSourceText = [keteranganKunjungan, tableKeterangan]
@@ -785,11 +824,15 @@ export function validateLkmResult(result: JsonObject): ValidationResult {
       keteranganKunjungan,
       tableKeterangan,
       keywordSourceText,
+      tanggalKunjungan,
     },
   }
 
   const transactionDates = collectTransactionDates(cardSales, qrisReceipts, brizziReceipts)
-  const currentMonthYear = getCurrentMonthYear('Asia/Jakarta')
+  const kunjunganDateParsed = tanggalKunjungan ? parseDateMonthYear(tanggalKunjungan) : null
+  const currentMonthYear = kunjunganDateParsed
+    ? { month: kunjunganDateParsed.month, year: kunjunganDateParsed.year }
+    : getCurrentMonthYear('Asia/Jakarta')
 
   const dateChecks = transactionDates.map((dateText) => {
     const parsed = parseDateMonthYear(dateText)
@@ -808,23 +851,57 @@ export function validateLkmResult(result: JsonObject): ValidationResult {
       entry.parsed !== null,
   )
 
-  const rule3Passed =
-    parsedDateChecks.length > 0 &&
-    parsedDateChecks.every((entry) => entry.inCurrentMonth)
+  const referenceDateText = kunjunganDateParsed
+    ? formatParsedDate(kunjunganDateParsed)
+    : `${String(1).padStart(2, '0')}/${String(currentMonthYear.month).padStart(2, '0')}/${currentMonthYear.year}`
+
+  const similarityChecks = parsedDateChecks.map((entry) => {
+    const transactionDateText = formatParsedDate(entry.parsed)
+    const similarityPercent = Math.round(similarityScore(referenceDateText, transactionDateText) * 100)
+    return {
+      raw: entry.raw,
+      transactionDateText,
+      referenceDateText,
+      similarityPercent,
+      inCurrentMonth: entry.inCurrentMonth,
+    }
+  })
+
+  const allDatesExactMatch =
+    similarityChecks.length > 0 &&
+    similarityChecks.every((entry) => entry.similarityPercent === 100)
+  const hasSimilarityBelow50 = similarityChecks.some((entry) => entry.similarityPercent < 50)
+  const hasSimilarityBetween50And99 = similarityChecks.some(
+    (entry) => entry.similarityPercent >= 50 && entry.similarityPercent < 100,
+  )
+
+  const rule3Passed = allDatesExactMatch
 
   const rule3: ValidationRuleResult = {
     ruleCode: 'R3_PERIOD_CURRENT_MONTH',
     title: 'Periode transaksi berada pada bulan berjalan',
     passed: rule3Passed,
     reason: rule3Passed
-      ? 'Semua tanggal transaksi berada di bulan berjalan.'
+      ? 'Semua tanggal transaksi identik dengan tanggal acuan kunjungan (100%).'
       : parsedDateChecks.length === 0
       ? 'Tanggal transaksi tidak berhasil diparse dari OCR.'
-      : 'Ada tanggal transaksi di luar bulan berjalan.',
+      : hasSimilarityBelow50
+      ? 'Tidak valid: terdapat tanggal transaksi dengan kemiripan di bawah 50% terhadap tanggal acuan.'
+      : hasSimilarityBetween50And99
+      ? 'Perlu pengecekan manual: kemiripan tanggal transaksi di atas 50% namun belum 100%.'
+      : 'Tanggal transaksi tidak sesuai tanggal acuan.',
     evidence: {
       currentMonth: currentMonthYear.month,
       currentYear: currentMonthYear.year,
+      referenceDateSource: kunjunganDateParsed ? 'tanggalKunjungan' : 'serverTimeAsiaJakarta',
+      tanggalKunjungan,
+      referenceDateText,
       dateChecks,
+      similarityChecks,
+      threshold: {
+        valid: 100,
+        manualCheckAbove: 50,
+      },
       parsedDateCount: parsedDateChecks.length,
       unreadableDateCount: dateChecks.length - parsedDateChecks.length,
     },

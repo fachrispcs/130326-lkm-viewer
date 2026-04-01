@@ -50,6 +50,19 @@ type ExportRow = {
   valid: string;
 };
 
+type AuthUser = {
+  name: string | null;
+  email: string | null;
+  preferredUsername: string | null;
+};
+
+type AuthSessionResponse = {
+  authenticated: boolean;
+  user?: AuthUser;
+};
+
+type ValidationRule = NonNullable<ApiResponse["validation"]>["ruleResults"][number];
+
 function deriveOcrText(result: Record<string, unknown>): string {
   const directSample = result.rawTextSample;
   if (typeof directSample === "string" && directSample.trim()) {
@@ -279,6 +292,21 @@ function getRuleByCode(response: ApiResponse | undefined, ruleCode: string) {
   return response?.validation?.ruleResults.find((rule) => rule.ruleCode === ruleCode);
 }
 
+function isNeedManualChecking(rule: ValidationRule | undefined): boolean {
+  if (!rule || rule.ruleCode !== "R3_PERIOD_CURRENT_MONTH") return false;
+  const reason = (rule.reason || "").toLowerCase();
+  if (reason.includes("perlu pengecekan manual")) return true;
+
+  const similarityChecks = (rule.evidence as Record<string, unknown>)?.similarityChecks;
+  if (!Array.isArray(similarityChecks)) return false;
+
+  return similarityChecks.some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const similarityPercent = Number((entry as Record<string, unknown>).similarityPercent);
+    return Number.isFinite(similarityPercent) && similarityPercent > 50 && similarityPercent < 100;
+  });
+}
+
 function readFirstText(value: unknown): string | null {
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -300,10 +328,23 @@ function cleanupMerchantName(value: string): string | null {
   if (!cleaned) return null;
 
   const lowered = cleaned.toLowerCase();
+  const genericKeywords = [
+    "nama merchant",
+    "data merchant",
+    "laporan kunjungan merchant",
+    "implementasi",
+    "status",
+    "pembayaran",
+    "sale",
+    "void",
+    "refund",
+    "qris",
+  ];
+  if (genericKeywords.some((keyword) => lowered.includes(keyword))) {
+    return null;
+  }
+
   if (
-    lowered === "nama merchant" ||
-    lowered === "data merchant" ||
-    lowered === "laporan kunjungan merchant" ||
     lowered === "mid" ||
     lowered === "tid" ||
     lowered === "alamat"
@@ -315,8 +356,11 @@ function cleanupMerchantName(value: string): string | null {
 }
 
 function extractMerchantFromDataMerchantTable(rawText: string): string | null {
+  const namaMerchantLabelPattern = /na\w{1,4}\s+merchant/i;
+  const dataMerchantLabelPattern = /da\w{1,4}\s+merchant/i;
+
   const fullTextMatch = rawText.match(
-    /data\s+merchant[\s\S]{0,2400}?na\w{1,3}\s+merchant\s*[:\-]?\s*([\s\S]{1,240}?)(?=\b(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|data\s+petugas|pengecekan\/aktivitas\/informasi)\b|$)/i,
+    /da\w{1,4}\s+merchant[\s\S]{0,2400}?na\w{1,4}\s+merchant\s*[:\-]?\s*([\s\S]{1,240}?)(?=\b(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|data\s+petugas|pengecekan\/aktivitas\/informasi)\b|$)/i,
   );
   if (fullTextMatch?.[1]) {
     const candidate = cleanupMerchantName(fullTextMatch[1]);
@@ -326,7 +370,7 @@ function extractMerchantFromDataMerchantTable(rawText: string): string | null {
   const normalized = rawText.replace(/\s+/g, " ").trim();
   if (normalized) {
     const compactMatch = normalized.match(
-      /data\s+merchant.{0,1200}?na\w{1,3}\s+merchant\s*[:\-]?\s*(.{1,120}?)(?=\s+(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|data\s+petugas|pengecekan\/aktivitas\/informasi)\b|$)/i,
+      /da\w{1,4}\s+merchant.{0,1200}?na\w{1,4}\s+merchant\s*[:\-]?\s*(.{1,120}?)(?=\s+(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|data\s+petugas|pengecekan\/aktivitas\/informasi)\b|$)/i,
     );
     if (compactMatch?.[1]) {
       const candidate = cleanupMerchantName(compactMatch[1]);
@@ -341,7 +385,7 @@ function extractMerchantFromDataMerchantTable(rawText: string): string | null {
 
   if (!lines.length) return null;
 
-  const dataMerchantIndex = lines.findIndex((line) => /^data\s+merchant\b/i.test(line));
+  const dataMerchantIndex = lines.findIndex((line) => dataMerchantLabelPattern.test(line));
   if (dataMerchantIndex < 0) return null;
 
   const boundaryIndex = lines.findIndex((line, index) => {
@@ -358,13 +402,34 @@ function extractMerchantFromDataMerchantTable(rawText: string): string | null {
 
   for (let i = 0; i < block.length; i += 1) {
     const line = block[i];
-    const inlineMatch = line.match(/^nama\s+merchant\b\s*[:\-]?\s*(.+)$/i);
+    const dataMerchantInlineMatch = line.match(/^da\w{1,4}\s+merchant\b\s*[:\-]?\s*(.+)$/i);
+    if (dataMerchantInlineMatch?.[1]) {
+      const candidate = cleanupMerchantName(dataMerchantInlineMatch[1]);
+      if (candidate) return candidate;
+    }
+
+    if (dataMerchantLabelPattern.test(line)) {
+      for (let j = i + 1; j < block.length; j += 1) {
+        const nextLine = block[j];
+        if (
+          /^(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|longitude|latitude)\b/i.test(
+            nextLine,
+          )
+        ) {
+          break;
+        }
+        const candidate = cleanupMerchantName(nextLine);
+        if (candidate) return candidate;
+      }
+    }
+
+    const inlineMatch = line.match(/^na\w{1,4}\s+merchant\b\s*[:\-]?\s*(.+)$/i);
     if (inlineMatch?.[1]) {
       const candidate = cleanupMerchantName(inlineMatch[1]);
       if (candidate) return candidate;
     }
 
-    if (/^nama\s+merchant\b\s*[:\-]?$/i.test(line)) {
+    if (namaMerchantLabelPattern.test(line)) {
       for (let j = i + 1; j < block.length; j += 1) {
         const nextLine = block[j];
         if (
@@ -495,6 +560,7 @@ function buildExportRows(batchResults: BatchResultItem[]): ExportRow[] {
 
     const score = response?.validation?.score ?? 0;
     const isValidByScore = score === 100;
+    const isManualChecking = isNeedManualChecking(rule3);
 
     return {
       no: index + 1,
@@ -505,7 +571,7 @@ function buildExportRows(batchResults: BatchResultItem[]): ExportRow[] {
       periodCurrentMonth: toYesNo(Boolean(rule3?.passed)),
       qrisOnly: toYesNo(Boolean(rule4?.passed)),
       brizziOnly: toYesNo(Boolean(rule5?.passed)),
-      valid: isValidByScore ? "valid" : "tidak valid",
+      valid: isManualChecking ? "need manual checking" : isValidByScore ? "valid" : "tidak valid",
     };
   });
 }
@@ -739,6 +805,8 @@ function downloadXlsx(rows: ExportRow[]): void {
 }
 
 export default function Home() {
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -752,6 +820,40 @@ export default function Home() {
     };
   }, [batchResults]);
 
+  useEffect(() => {
+    let mounted = true;
+
+    const validateSession = async () => {
+      try {
+        const response = await fetch("/api/auth/session", { cache: "no-store" });
+        if (!mounted) return;
+
+        if (!response.ok) {
+          window.location.href = "/login";
+          return;
+        }
+
+        const body = (await response.json()) as AuthSessionResponse;
+        if (!body.authenticated) {
+          window.location.href = "/login";
+          return;
+        }
+
+        setAuthUser(body.user || null);
+      } catch {
+        if (mounted) window.location.href = "/login";
+      } finally {
+        if (mounted) setAuthReady(true);
+      }
+    };
+
+    validateSession();
+
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const selectedResult = useMemo(() => {
     const byId = batchResults.find((item) => item.id === selectedResultId);
     if (byId?.response) return byId;
@@ -761,6 +863,8 @@ export default function Home() {
   const selectedData = selectedResult?.response ?? null;
   const selectedPageTexts = selectedResult?.pageTexts ?? [];
   const selectedEvidencePreviewUrls = selectedResult?.evidencePreviewUrls ?? [];
+  const selectedHasManualChecking =
+    selectedData?.validation?.ruleResults?.some((rule) => isNeedManualChecking(rule)) ?? false;
 
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -803,6 +907,10 @@ export default function Home() {
 
           const body = (await response.json()) as ApiResponse & { error?: string };
           if (!response.ok) {
+            if (response.status === 401) {
+              window.location.href = "/login";
+              return;
+            }
             throw new Error(body.error || "Gagal memproses PDF.");
           }
 
@@ -859,11 +967,34 @@ export default function Home() {
     return Math.max(0, Math.min(100, Math.round(ratio * 100)));
   }, [progress.processed, progress.total]);
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-100 px-4 py-10">
+        <main className="mx-auto w-full max-w-5xl rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+          <p className="text-sm text-slate-600">Memeriksa sesi login...</p>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-100 py-10">
       <main className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4">
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-          <h1 className="text-2xl font-bold text-slate-900">PDF OCR LKM Validator</h1>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <h1 className="text-2xl font-bold text-slate-900">PDF OCR LKM Validator</h1>
+            <div className="flex items-center gap-2">
+              <span className="rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs text-slate-700">
+                {authUser?.name || authUser?.preferredUsername || authUser?.email || "User"}
+              </span>
+              <a
+                href="/api/auth/logout"
+                className="rounded-md bg-slate-800 px-3 py-1 text-xs font-semibold text-white hover:bg-slate-900"
+              >
+                Logout
+              </a>
+            </div>
+          </div>
           <p className="mt-2 text-sm text-slate-600">
             Batch PDF akan diubah jadi image di browser, lalu image diproses OCR Google Vision
             untuk menghasilkan data terstruktur dan validasi LKM.
@@ -963,13 +1094,21 @@ export default function Home() {
                   {batchResults.map((item, index) => {
                     const row = exportRows[index];
                     const isSelected = item.id === selectedResult?.id;
+                    const validLabel = (row?.valid || "tidak valid").toLowerCase();
+                    const validClassName = validLabel.includes("manual")
+                      ? "text-amber-700"
+                      : validLabel === "valid"
+                        ? "text-emerald-700"
+                        : "text-red-700";
 
                     return (
                       <tr key={item.id} className={isSelected ? "bg-blue-50" : "bg-white"}>
                         <td className="border-t border-slate-200 px-3 py-2">{index + 1}</td>
                         <td className="border-t border-slate-200 px-3 py-2">{item.fileName}</td>
                         <td className="border-t border-slate-200 px-3 py-2">{row?.namaMerchant || "-"}</td>
-                        <td className="border-t border-slate-200 px-3 py-2">{row?.valid || "tidak valid"}</td>
+                        <td className={`border-t border-slate-200 px-3 py-2 font-medium ${validClassName}`}>
+                          {row?.valid || "tidak valid"}
+                        </td>
                         <td className="border-t border-slate-200 px-3 py-2">
                           {item.response ? (
                             <button
@@ -1004,12 +1143,14 @@ export default function Home() {
               <div className="mt-3 flex flex-wrap items-center gap-3">
                 <span
                   className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                    selectedData.validation.status === "VALID"
+                    selectedHasManualChecking
+                      ? "bg-amber-100 text-amber-800"
+                      : selectedData.validation.status === "VALID"
                       ? "bg-emerald-100 text-emerald-800"
                       : "bg-red-100 text-red-700"
                   }`}
                 >
-                  {selectedData.validation.status}
+                  {selectedHasManualChecking ? "NEED MANUAL CHECKING" : selectedData.validation.status}
                 </span>
                 <span className="text-sm text-slate-700">
                   Skor: <span className="font-semibold">{selectedData.validation.score}</span>/100
@@ -1021,20 +1162,32 @@ export default function Home() {
               <div className="mt-4 space-y-3">
                 {selectedData.validation.ruleResults.map((rule) => (
                   <div key={rule.ruleCode} className="rounded-xl border border-slate-200 p-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-medium text-slate-500">{rule.ruleCode}</span>
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
-                          rule.passed
-                            ? "bg-emerald-100 text-emerald-800"
-                            : "bg-red-100 text-red-700"
-                        }`}
-                      >
-                        {rule.passed ? "PASS" : "FAIL"}
-                      </span>
-                    </div>
-                    <p className="mt-2 text-sm font-medium text-slate-900">{rule.title}</p>
-                    <p className="mt-1 text-sm text-slate-600">{rule.reason}</p>
+                    {(() => {
+                      const isManualChecking = isNeedManualChecking(rule);
+                      const badgeClass = rule.passed
+                        ? "bg-emerald-100 text-emerald-800"
+                        : isManualChecking
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-red-100 text-red-700";
+                      const badgeText = rule.passed
+                        ? "PASS"
+                        : isManualChecking
+                          ? "NEED MANUAL CHECKING"
+                          : "FAIL";
+
+                      return (
+                        <>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-medium text-slate-500">{rule.ruleCode}</span>
+                            <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${badgeClass}`}>
+                              {badgeText}
+                            </span>
+                          </div>
+                          <p className="mt-2 text-sm font-medium text-slate-900">{rule.title}</p>
+                          <p className="mt-1 text-sm text-slate-600">{rule.reason}</p>
+                        </>
+                      );
+                    })()}
                     {!rule.passed && selectedEvidencePreviewUrls.length ? (
                       <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-2">
                         <p className="mb-2 text-xs font-medium text-slate-600">

@@ -1,6 +1,7 @@
 import { createSign } from 'node:crypto'
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { validateLkmResult } from '@/lib/lkm-validation'
+import { getSessionFromRequest } from '@/lib/auth-session'
 
 const VISION_TIMEOUT_MS = 120_000
 const TOTAL_REQUEST_TIMEOUT_MS = 180_000
@@ -505,6 +506,156 @@ function ensureRetrievedDataShape(parsed: JsonObject): JsonObject {
   }
 }
 
+function cleanupMerchantName(value: string): string | null {
+  const cleaned = value.replace(/\s+/g, ' ').trim()
+  if (!cleaned) return null
+
+  const lowered = cleaned.toLowerCase()
+  const genericKeywords = [
+    'nama merchant',
+    'data merchant',
+    'laporan kunjungan merchant',
+    'implementasi',
+    'status',
+    'pembayaran',
+    'sale',
+    'void',
+    'refund',
+    'qris',
+  ]
+
+  if (genericKeywords.some((keyword) => lowered.includes(keyword))) {
+    return null
+  }
+
+  if (lowered === 'mid' || lowered === 'tid' || lowered === 'alamat') {
+    return null
+  }
+
+  return cleaned
+}
+
+function extractMerchantFromDataMerchantTable(rawText: string): string | null {
+  const namaMerchantLabelPattern = /na\w{1,4}\s+merchant/i
+  const dataMerchantLabelPattern = /da\w{1,4}\s+merchant/i
+
+  const fullTextMatch = rawText.match(
+    /da\w{1,4}\s+merchant[\s\S]{0,2400}?na\w{1,4}\s+merchant\s*[:\-]?\s*([\s\S]{1,240}?)(?=\b(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|data\s+petugas|pengecekan\/aktivitas\/informasi)\b|$)/i,
+  )
+  if (fullTextMatch?.[1]) {
+    const candidate = cleanupMerchantName(fullTextMatch[1])
+    if (candidate) return candidate
+  }
+
+  const normalized = rawText.replace(/\s+/g, ' ').trim()
+  if (normalized) {
+    const compactMatch = normalized.match(
+      /da\w{1,4}\s+merchant.{0,1200}?na\w{1,4}\s+merchant\s*[:\-]?\s*(.{1,120}?)(?=\s+(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|data\s+petugas|pengecekan\/aktivitas\/informasi)\b|$)/i,
+    )
+    if (compactMatch?.[1]) {
+      const candidate = cleanupMerchantName(compactMatch[1])
+      if (candidate) return candidate
+    }
+  }
+
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+
+  if (!lines.length) return null
+
+  const dataMerchantIndex = lines.findIndex((line) => dataMerchantLabelPattern.test(line))
+  if (dataMerchantIndex < 0) return null
+
+  const boundaryIndex = lines.findIndex((line, index) => {
+    if (index <= dataMerchantIndex) return false
+    return (
+      /^data\s+petugas/i.test(line) ||
+      /^pengecekan\/aktivitas\/informasi/i.test(line) ||
+      /^keterangan\s+kunjungan/i.test(line)
+    )
+  })
+
+  const searchEnd = boundaryIndex >= 0 ? boundaryIndex : lines.length
+  const block = lines.slice(dataMerchantIndex, searchEnd)
+
+  for (let i = 0; i < block.length; i += 1) {
+    const line = block[i]
+    const dataMerchantInlineMatch = line.match(/^da\w{1,4}\s+merchant\b\s*[:\-]?\s*(.+)$/i)
+    if (dataMerchantInlineMatch?.[1]) {
+      const candidate = cleanupMerchantName(dataMerchantInlineMatch[1])
+      if (candidate) return candidate
+    }
+
+    if (dataMerchantLabelPattern.test(line)) {
+      for (let j = i + 1; j < block.length; j += 1) {
+        const nextLine = block[j]
+        if (
+          /^(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc|longitude|latitude)\b/i.test(
+            nextLine,
+          )
+        ) {
+          break
+        }
+        const candidate = cleanupMerchantName(nextLine)
+        if (candidate) return candidate
+      }
+    }
+
+    const inlineMatch = line.match(/^na\w{1,4}\s+merchant\b\s*[:\-]?\s*(.+)$/i)
+    if (inlineMatch?.[1]) {
+      const candidate = cleanupMerchantName(inlineMatch[1])
+      if (candidate) return candidate
+    }
+
+    if (namaMerchantLabelPattern.test(line)) {
+      for (let j = i + 1; j < block.length; j += 1) {
+        const nextLine = block[j]
+        if (/^(?:mid|tid|alamat|new\s+edc|old\s+edc|jenis\s+edc|merk\/type\s+edc)\b/i.test(nextLine)) {
+          break
+        }
+        const candidate = cleanupMerchantName(nextLine)
+        if (candidate) return candidate
+      }
+    }
+  }
+
+  return null
+}
+
+function ensureMerchantNameFromOcr(parsed: JsonObject, ocrText: string): JsonObject {
+  const merchantFromOcr = extractMerchantFromDataMerchantTable(ocrText)
+  if (!merchantFromOcr) return parsed
+
+  const retrievedData =
+    parsed.retrievedData && typeof parsed.retrievedData === 'object'
+      ? (parsed.retrievedData as JsonObject)
+      : {}
+  const dataMerchant =
+    retrievedData.dataMerchant && typeof retrievedData.dataMerchant === 'object'
+      ? (retrievedData.dataMerchant as JsonObject)
+      : {}
+  const currentMerchantRaw = dataMerchant.merchantName
+  const currentMerchant =
+    typeof currentMerchantRaw === 'string' ? cleanupMerchantName(currentMerchantRaw) : null
+
+  if (currentMerchant) {
+    return parsed
+  }
+
+  return {
+    ...parsed,
+    retrievedData: {
+      ...retrievedData,
+      dataMerchant: {
+        ...dataMerchant,
+        merchantName: merchantFromOcr,
+      },
+    },
+  }
+}
+
 function decodeDataUrl(dataUrl: string): string {
   const base64 = dataUrl.split(',')[1]
   if (!base64) {
@@ -562,17 +713,85 @@ function extractFirstTidFromText(rawText: string): string | null {
   return null
 }
 
-function extractHeaderTidFromOcrText(ocrText: string): string | null {
-  const lower = ocrText.toLowerCase()
-  const dataMerchantIndex = lower.indexOf('data merchant')
+function getOcrPageTexts(ocrText: string): string[] {
+  const byPageMarker = ocrText
+    .split(/(?=\[PAGE\s+\d+\])/i)
+    .map((chunk) =>
+      chunk
+        .replace(/^\[PAGE\s+\d+\]\s*/i, '')
+        .trim(),
+    )
+    .filter(Boolean)
 
-  if (dataMerchantIndex >= 0) {
-    const dataMerchantBlock = ocrText.slice(dataMerchantIndex, dataMerchantIndex + 3500)
-    const fromBlock = extractFirstTidFromText(dataMerchantBlock)
-    if (fromBlock) return fromBlock
+  if (byPageMarker.length > 0) return byPageMarker
+  const fallback = ocrText.trim()
+  return fallback ? [fallback] : []
+}
+
+function extractHeaderTidFromOcrText(ocrText: string): string | null {
+  const firstPageText = getOcrPageTexts(ocrText)[0]
+  if (!firstPageText) return null
+
+  const lines = firstPageText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+
+  const dataMerchantLabelPattern = /da\w{1,4}\s+merchant/i
+  const boundaryPattern =
+    /^(?:data\s+petugas|pengecekan\/aktivitas\/informasi|keterangan\s+kunjungan)\b/i
+
+  const dataMerchantIndex = lines.findIndex((line) => dataMerchantLabelPattern.test(line))
+  if (dataMerchantIndex < 0) return null
+
+  const boundaryIndex = lines.findIndex((line, index) => {
+    if (index <= dataMerchantIndex) return false
+    return boundaryPattern.test(line)
+  })
+
+  const searchEnd = boundaryIndex >= 0 ? boundaryIndex : lines.length
+  const dataMerchantLines = lines.slice(dataMerchantIndex, searchEnd)
+  const dataMerchantBlock = dataMerchantLines.join('\n')
+  const fromDataMerchantBlock = extractFirstTidFromText(dataMerchantBlock)
+  if (fromDataMerchantBlock) {
+    return fromDataMerchantBlock
   }
 
-  return extractFirstTidFromText(ocrText)
+  const beforeDataMerchant = lines
+    .slice(Math.max(0, dataMerchantIndex - 10), dataMerchantIndex)
+    .join('\n')
+    .toLowerCase()
+  const hasStructuredDataMerchantLabels =
+    /\bnama\s+merchant\b/.test(beforeDataMerchant) &&
+    /\bmid\b/.test(beforeDataMerchant) &&
+    /\btid\b/.test(beforeDataMerchant) &&
+    /\balamat\b/.test(beforeDataMerchant)
+
+  if (hasStructuredDataMerchantLabels) {
+    const valueCandidates = dataMerchantLines
+      .slice(1, 16)
+      .filter(
+        (line) =>
+          !/^(?:longitude|latitude|old\s+edc|jenis\s+edc|merk\/type\s+edc|data\s+petugas|pengecekan\/aktivitas\/informasi|keterangan\s+kunjungan)\b/i.test(
+            line,
+          ),
+      )
+
+    const fromThirdValue = normalizeTidValue(valueCandidates[2] ?? null)
+    if (fromThirdValue) return fromThirdValue
+  }
+
+  const numericCandidates = dataMerchantLines
+    .slice(1, 24)
+    .map((line) => line.replace(/\s+/g, ''))
+    .filter((line) => /^\d{6,20}$/.test(line))
+
+  if (numericCandidates.length >= 2) {
+    const fromSecondNumeric = normalizeTidValue(numericCandidates[1] ?? null)
+    if (fromSecondNumeric) return fromSecondNumeric
+  }
+
+  return null
 }
 
 function parseCurrencyLikeNumber(raw: string): number | null {
@@ -1144,15 +1363,22 @@ async function parseImagesWithVision(
   if (hasJsonPayload) {
     const raw = decodeDataUrl(imageDataUrls[0])
     const parsed = safeJsonParse(raw) as JsonObject
-    return ensureRetrievedDataShape(enrichParsedWithLkmFields(parsed))
+    const normalized = ensureRetrievedDataShape(enrichParsedWithLkmFields(parsed))
+    return ensureMerchantNameFromOcr(normalized, fullOcrText)
   }
 
   const parsed = parseOcrTextToJson(fullOcrText)
-  return ensureRetrievedDataShape(enrichParsedWithLkmFields(parsed))
+  const normalized = ensureRetrievedDataShape(enrichParsedWithLkmFields(parsed))
+  return ensureMerchantNameFromOcr(normalized, fullOcrText)
 }
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
   try {
+    const session = getSessionFromRequest(request)
+    if (!session) {
+      return NextResponse.json({ error: 'Sesi login tidak valid. Silakan login ulang.' }, { status: 401 })
+    }
+
     const formData = await withTimeout(
       request.formData(),
       TOTAL_REQUEST_TIMEOUT_MS,
