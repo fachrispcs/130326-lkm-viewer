@@ -48,6 +48,7 @@ NEXT_PUBLIC_APP_URL=http://localhost:3000
 ALLOWED_LOGIN_EMAIL_DOMAIN=pcsindonesia.co.id
 # Optional:
 # KEYCLOAK_SCOPE="openid profile email"
+# TID_PROCESS_WEBHOOK_URL=https://iowa.unit-rai.com/webhook/c808eca6-fa07-4aee-8be5-93c6b8c85a84
 ```
 
 Atur juga `Valid redirect URIs` di client Keycloak:
@@ -60,6 +61,12 @@ Atur juga `Valid redirect URIs` di client Keycloak:
 - `multipart/form-data`
 - Field:
   - `receiptImages` (wajib, image hasil render halaman PDF dari frontend)
+- `POST /api/process-tid`
+- `application/json`
+- Body:
+  - `tids` (array string, wajib)
+  - `month` (angka 1-12, wajib)
+  - `year` (angka tahun, wajib)
 
 ## Cara parsing
 
